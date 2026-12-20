@@ -1,0 +1,78 @@
+{
+  "appJsonVersion": "1.1",
+  "author": "lgc",
+  "version": "1.0.0",
+  "entry": "main.js",
+  "icon": "icon.png",
+  "debug": false,
+  "appInfo": {
+    "appName": "$t:APP_NAME",
+    "description": "$t:APP_DESCRIPTION",
+    "networkDescription": "$t:NETWORK_DESCRIPTION"
+  },
+  "locales": {
+    "zh-CN": "zh-CN.json",
+    "en-US": "en-US.json"
+  },
+  "defaultLocale": "zh-CN",
+  "permissions": [
+    "network",
+    "dataNode"
+  ],
+  "networkDomains": [
+    "*"
+  ],
+  "dataNodes": {
+    "config": {
+      "scope": "user",
+      "isPublic": false
+    }
+  },
+  "microAppId": "lgc-zmusic",
+  "apiVersion": "1.0.19",
+  "components": {
+    "pages": {
+      "zmusic-config": {
+        "background": "linear-gradient(135deg, #f5f7fa 0%, #e4ecf7 100%)",
+        "backgroundDark": "#1a1a1a",
+        "headerTextColor": "#2c3e50",
+        "headerTextColorDark": "#e8e8e8",
+        "width": 620,
+        "height": 640,
+        "resize": true,
+        "move": true,
+        "showFullscreenBtn": true
+      },
+      "zmusic-main": {
+        "type": "main",
+        "background": "linear-gradient(135deg, #f7f9fc 0%, #eef2f8 100%)",
+        "backgroundDark": "#141414",
+        "headerTextColor": "#2c3e50",
+        "headerTextColorDark": "#e8e8e8",
+        "width": 960,
+        "height": 700,
+        "resize": true,
+        "move": true,
+        "showFullscreenBtn": true
+      }
+    },
+    "widgets": {
+      "zmusic-now-playing": {
+        "configComponentName": "zmusic-config",
+        "widgetName": "$t:WIDGET_NAME",
+        "widgetDescription": "$t:WIDGET_DESCRIPTION",
+        "sort": 10,
+        "size": [
+          "1x1",
+          "1x2",
+          "2x1",
+          "2x2",
+          "2x4",
+          "1xfull",
+          "4x4"
+        ],
+        "background": ""
+      }
+    }
+  }
+}
