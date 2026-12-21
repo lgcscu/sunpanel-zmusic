@@ -14,6 +14,7 @@ import {
   loadConfig,
   subsonicCall,
   clearUrlCache,
+  asArray,
 } from './subsonic.js';
 import { parseStructuredLyrics, parseLegacyLyrics } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
@@ -352,6 +353,42 @@ export function enqueue(songs) {
   state.queue = [...state.queue, ...songs];
   persist();
   emit();
+}
+
+/** 随便听听：从极音乐乐库随机取一批歌曲并立即播放 */
+export async function playRandomFromLibrary(size = 30) {
+  const config = state.config;
+  if (!config || !config.apiBase) {
+    state.error = '尚未配置极音乐连接信息';
+    emit();
+    return false;
+  }
+  try {
+    const response = await subsonicCall(api, config, 'getRandomSongs', { size });
+    let songs = asArray(response?.randomSongs?.song);
+    if (songs.length === 0) {
+      // 兼容不支持 getRandomSongs 的服务：随机取一张专辑再取其中的歌曲
+      const albumRes = await subsonicCall(api, config, 'getAlbumList2', { type: 'random', size: 8 });
+      const albums = asArray(albumRes?.albumList2?.album);
+      const pick = albums[Math.floor(Math.random() * albums.length)];
+      if (pick) {
+        const album = await subsonicCall(api, config, 'getAlbum', { id: pick.id });
+        songs = asArray(album?.album?.song);
+      }
+    }
+    if (songs.length === 0) {
+      state.error = '乐库中暂无可随机播放的歌曲';
+      emit();
+      return false;
+    }
+    state.error = '';
+    playQueue(songs, 0, null);
+    return true;
+  } catch (error) {
+    state.error = `随机播放失败：${error?.message || error}`;
+    emit();
+    return false;
+  }
 }
 
 /** 当前应展示的曲目清单：优先当前歌曲所属专辑/歌单，来源不明时显示播放队列 */
