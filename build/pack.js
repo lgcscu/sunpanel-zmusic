@@ -4,7 +4,7 @@
  */
 
 import AdmZip from 'adm-zip';
-import { readFileSync, readdirSync, statSync, existsSync } from 'fs';
+import { readFileSync, readdirSync, statSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
@@ -51,7 +51,9 @@ function pack() {
 
   const { microAppId, version } = JSON.parse(readFileSync(join(projectRoot, 'app.json'), 'utf-8'));
   const zipFileName = `${microAppId}-${version}.zip`;
-  const zipPath = join(projectRoot, 'packages', zipFileName);
+  const packagesDir = join(projectRoot, 'packages');
+  if (!existsSync(packagesDir)) mkdirSync(packagesDir, { recursive: true });
+  const zipPath = join(packagesDir, zipFileName);
 
   const zip = new AdmZip();
   const excludedFiles = [];

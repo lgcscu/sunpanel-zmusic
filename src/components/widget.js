@@ -667,6 +667,7 @@ export class Widget extends SunPanelWidgetElement {
       return html`<div class="lyrics empty">${this.t('WIDGET_NO_LYRICS')}</div>`;
     }
     const active = this._lyricIndex();
+    const kp = active >= 0 ? this._lineProgress(active) : 0;
     // 1×full：全部歌词按顺序排成一条连续滚动带，两句之间空 2 个字符，
     // 随播放进度自右向左连续滚动，正在唱的一句点亮显示
     if (this._size === '1xfull') {
@@ -684,6 +685,8 @@ export class Widget extends SunPanelWidgetElement {
     (item) => html`<span
               class="ticker-line ${item.index === idx ? 'active' : ''}"
               data-index=${item.index}
+              data-text=${item.text}
+              style=${item.index === idx ? `--kp:${kp.toFixed(3)}` : nothing}
             >${item.text}</span><span class="ticker-gap" aria-hidden="true"></span>`,
   )}
         </div>
@@ -696,12 +699,50 @@ export class Widget extends SunPanelWidgetElement {
         ${lyr.lines.map(
     (line, index) => html`<div
             class="lyric-line ${index === active ? 'active' : ''} ${index < active ? 'past' : ''}"
+            data-text=${index === active ? line.text : nothing}
+            style=${index === active ? `--kp:${kp.toFixed(3)}` : nothing}
           >
             ${line.text}
           </div>`,
   )}
       </div>
     </div>`;
+  }
+
+  /**
+   * 当前行已唱进度 0~1：同步歌词按「本行开始 → 下一行开始」插值；
+   * 未同步歌词按播放总进度均分到各行。用于歌词渐变填色与滚动带位移。
+   */
+  _lineProgress(active) {
+    const lyr = this.playback.lyrics;
+    if (!lyr || !lyr.lines || !lyr.lines.length || active < 0) return 0;
+    const time = this.playback.currentTime || 0;
+    const effective = lyr.synced ? time + 0.15 : time;
+    let start = 0;
+    let end = 1;
+    if (lyr.synced) {
+      start = lyr.lines[active]?.time || 0;
+      const next = lyr.lines[active + 1];
+      if (next) {
+        end = next.time;
+      } else {
+        const duration = this.playback.duration || 0;
+        end = duration > start ? duration : start + 1;
+      }
+    } else {
+      const duration = this.playback.duration || 0;
+      const count = lyr.lines.length || 1;
+      if (duration > 0) {
+        start = (active / count) * duration;
+        end = ((active + 1) / count) * duration;
+      } else {
+        start = active;
+        end = active + 1;
+      }
+    }
+    const span = end - start;
+    if (!(span > 0.001)) return 1;
+    return Math.max(0, Math.min(1, (effective - start) / span));
   }
 
   _lyricIndex() {
@@ -777,29 +818,9 @@ export class Widget extends SunPanelWidgetElement {
     const line = track.querySelector(`.ticker-line[data-index="${active}"]`);
     if (!line) return false;
     const next = track.querySelector(`.ticker-line[data-index="${active + 1}"]`);
-    const time = this.playback.currentTime || 0;
-    const effective = lyr.synced ? time + 0.15 : time;
-    let progress = 0;
-    if (next) {
-      let start = 0;
-      let end = 1;
-      if (lyr.synced) {
-        start = lyr.lines[active]?.time || 0;
-        end = lyr.lines[active + 1]?.time || start;
-      } else {
-        const duration = this.playback.duration || 0;
-        const count = lyr.lines.length || 1;
-        if (duration > 0) {
-          start = (active / count) * duration;
-          end = ((active + 1) / count) * duration;
-        } else {
-          start = active;
-          end = active + 1;
-        }
-      }
-      const span = end - start;
-      progress = span > 0.001 ? Math.max(0, Math.min(1, (effective - start) / span)) : 0;
-    }
+    const progress = this._lineProgress(active);
+    // 当前句渐变填色随播放进度从左到右点亮
+    line.style.setProperty('--kp', progress.toFixed(3));
     const from = line.offsetLeft;
     const to = next ? next.offsetLeft : from;
     const lane = box.clientWidth;
@@ -2068,14 +2089,15 @@ export class Widget extends SunPanelWidgetElement {
       transform: translate3d(0, 0, 0);
     }
     .ticker-line {
+      position: relative;
       flex: none;
       white-space: nowrap;
       color: rgba(255, 255, 255, 0.32);
       transition: color 0.22s ease, text-shadow 0.22s ease;
     }
     .ticker-line.active {
-      color: #fff;
-      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6), 0 0 16px rgba(255, 255, 255, 0.22);
+      color: rgba(255, 255, 255, 0.72);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
     }
     .ticker-gap {
       flex: none;
@@ -2133,6 +2155,7 @@ export class Widget extends SunPanelWidgetElement {
       padding: 38% 0;
     }
     .lyric-line {
+      position: relative;
       font-size: inherit;
       line-height: 1.42;
       color: rgba(255, 255, 255, 0.5);
@@ -2145,12 +2168,38 @@ export class Widget extends SunPanelWidgetElement {
       color: rgba(255, 255, 255, 0.34);
     }
     .lyric-line.active {
-      color: #fff;
+      color: rgba(255, 255, 255, 0.82);
       font-weight: 600;
       transform: scale(1.04);
     }
     .lyrics.preview .lyric-line.active {
       transform: none;
+    }
+    /* 当前行「卡拉 OK」变色填充：已唱部分按 --kp（0~1）从左到右显示渐变色，未唱部分保持半透明底色 */
+    .lyric-line.active::after,
+    .ticker-line.active::after {
+      content: attr(data-text);
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      pointer-events: none;
+      white-space: inherit;
+      font-weight: inherit;
+      letter-spacing: inherit;
+      text-align: inherit;
+      line-height: inherit;
+      background: linear-gradient(90deg, #67e8f9 0%, #818cf8 46%, #e879f9 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      -webkit-text-fill-color: transparent;
+      text-shadow: none;
+      clip-path: inset(0 calc((1 - var(--kp, 1)) * 100%) 0 0);
+      transition: clip-path 0.3s linear;
+    }
+    .ticker-line.active::after {
+      transition: none;
     }
     .track-panel {
       position: absolute;
@@ -2158,9 +2207,10 @@ export class Widget extends SunPanelWidgetElement {
       top: 0;
       bottom: 0;
       z-index: 6;
-      width: max-content;
-      max-width: min(94%, 360px);
-      min-width: 62%;
+      /* 宽度随曲目标题长度自适应收缩，不再强制占满大半张卡片 */
+      width: fit-content;
+      min-width: min(112px, 88%);
+      max-width: min(88%, 300px);
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -2256,7 +2306,7 @@ export class Widget extends SunPanelWidgetElement {
     .track-item-name {
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 260px;
+      max-width: 220px;
     }
     .hint {
       position: relative;
