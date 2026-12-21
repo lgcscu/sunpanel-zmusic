@@ -2,28 +2,43 @@ import { SunPanelWidgetElement } from '@sun-panel/micro-app';
 import { html, css, nothing } from 'lit';
 import * as player from '../lib/player.js';
 import { formatDuration } from '../lib/subsonic.js';
+import {
+  MUSIC_ICON,
+  ICON_PLAY,
+  ICON_PAUSE,
+  ICON_PREV,
+  ICON_NEXT,
+  ICON_REPLAY,
+  ICON_TIMER,
+  modeButtonInner,
+  MODE_LABEL_KEY,
+} from '../lib/playback-ui.js';
+import { APP_ICON } from '../lib/icon-data.js';
 
-const MUSIC_ICON = html`
-  <svg viewBox="0 0 24 24" width="48" height="48" aria-hidden="true">
-    <path
-      fill="currentColor"
-      d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6zm2 14a2 2 0 1 1-2-2 2 2 0 0 1 2 2z"
-    />
-  </svg>
-`;
+const LYRICS_SIZES = new Set(['2x4', '4x4', '1xfull']);
 
 export class Widget extends SunPanelWidgetElement {
   static properties = {
     spCtx: { type: Object, attribute: false },
     playback: { type: Object, attribute: false },
     display: { type: Object, attribute: false },
+    tracklistOpen: { type: Boolean, attribute: false },
   };
 
   constructor() {
     super();
     this.playback = player.getState();
-    this.display = { showCover: true, showControls: true, autoOpen: false };
+    this.display = {
+      showCover: true,
+      showControls: true,
+      autoOpen: false,
+      coverStyle: 'square',
+      showLyrics: true,
+    };
+    this.tracklistOpen = false;
     this._unsubscribe = null;
+    this._lastLyricIndex = -2;
+    this._lastLyricSong = '';
   }
 
   onInitialized() {
@@ -42,10 +57,15 @@ export class Widget extends SunPanelWidgetElement {
 
   _syncDisplay(config) {
     if (!config) return;
+    const style = ['square', 'vinyl', 'disc'].includes(config.coverStyle)
+      ? config.coverStyle
+      : 'square';
     this.display = {
       showCover: config.showCover ?? true,
       showControls: config.showControls ?? true,
       autoOpen: config.autoOpen ?? false,
+      coverStyle: style,
+      showLyrics: config.showLyrics ?? true,
     };
   }
 
@@ -55,6 +75,14 @@ export class Widget extends SunPanelWidgetElement {
 
   get _song() {
     return this.playback.index >= 0 ? this.playback.queue[this.playback.index] : null;
+  }
+
+  get _size() {
+    return this.spCtx?.widgetInfo?.gridSize || '2x2';
+  }
+
+  get _artStyle() {
+    return this.display.coverStyle || 'square';
   }
 
   _openMain() {
@@ -75,201 +103,488 @@ export class Widget extends SunPanelWidgetElement {
     if (this.display.autoOpen) this._openMain();
   }
 
-  _cover(size, extraClass = '') {
-    const url = player.currentCoverUrl(size);
-    if (!this.display.showCover || !url) {
-      return html`<div class="cover-placeholder ${extraClass}">${MUSIC_ICON}</div>`;
-    }
-    return html`<img
-      class="cover ${extraClass}"
-      src=${url}
-      alt=""
-      loading="lazy"
-      @error=${(event) => {
+  _toggleTrackList(event) {
+    event?.stopPropagation?.();
+    this.tracklistOpen = !this.tracklistOpen;
+  }
+
+  _playFromList(event, index) {
+    event?.stopPropagation?.();
+    player.playTrackAt(index);
+    this.tracklistOpen = false;
+  }
+
+  _onCoverError(event) {
     event.target.style.display = 'none';
-    event.target.nextElementSibling?.classList.remove('hidden');
+    const next = event.target.nextElementSibling;
+    if (next) next.classList.add('show');
+  }
+
+  /* ---------------------------- 封面 / 唱片 ---------------------------- */
+
+  _artwork(size) {
+    const song = this._song;
+    const style = this._artStyle;
+    const url = this.display.showCover ? player.currentCoverUrl(size) : '';
+    const spin = this.playback.playing ? 'playing' : '';
+
+    if (style === 'vinyl') {
+      return html`<div class="artwork vinyl ${spin}">
+        ${url
+    ? html`<img
+            class="vinyl-cover"
+            src=${url}
+            alt=""
+            decoding="async"
+            @error=${this._onCoverError}
+          />`
+    : nothing}
+        <div class="vinyl-fallback cover-placeholder ${url ? '' : 'show'}">${MUSIC_ICON}</div>
+      </div>`;
+    }
+
+    if (style === 'disc') {
+      const label = (song?.album || song?.title || '♪').trim().slice(0, 1) || '♪';
+      return html`<div class="artwork disc ${spin}">
+        <div class="disc-center">
+          <div class="disc-label">${label}</div>
+        </div>
+      </div>`;
+    }
+
+    if (!url) {
+      return html`<div class="artwork square">
+        <div class="cover-placeholder">${MUSIC_ICON}</div>
+      </div>`;
+    }
+    return html`<div class="artwork square">
+      <img class="cover" src=${url} alt="" decoding="async" @error=${this._onCoverError} />
+      <div class="cover-placeholder fallback">${MUSIC_ICON}</div>
+    </div>`;
+  }
+
+  /* ---------------------------- 控件 ---------------------------- */
+
+  _openMainButton() {
+    return html`<button
+      class="open-main"
+      title=${this.t('WIDGET_OPEN')}
+      @click=${(event) => {
+    event.stopPropagation();
+    this._openMain();
   }}
-    /><div class="cover-placeholder ${extraClass} hidden">${MUSIC_ICON}</div>`;
+    >
+      <img src=${APP_ICON} alt="" />
+    </button>`;
+  }
+
+  _trackToggle() {
+    const list = player.getTrackList();
+    if (!this._song || !list.songs || list.songs.length === 0) return nothing;
+    const isSquare = this._artStyle === 'square';
+    const title = this.tracklistOpen ? this.t('WIDGET_TRACKLIST_HIDE') : this.t('WIDGET_TRACKLIST_SHOW');
+    if (isSquare) {
+      // 方形封面：唱针退化为一个简约小三角，尖端水平朝右（展开后旋转朝下）
+      return html`<button
+        class="track-toggle tri ${this.tracklistOpen ? 'open' : ''}"
+        title=${title}
+        @click=${this._toggleTrackList}
+      >
+        <svg class="arm-tri" viewBox="0 0 18 18" aria-hidden="true">
+          <path
+            d="M2 2.2 L16 9 L2 15.8 Z"
+            fill="#f4f6fb"
+            stroke="rgba(0,0,0,0.34)"
+            stroke-width="1.2"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>`;
+    }
+    // 黑胶 / 纯碟片：简约唱针覆盖在唱片上方（左上角支点 + 细长浅色唱臂 + 三角唱头），
+    // 唱臂短于支点到圆心的距离，针头只落在支点同侧的纹路上，不越过唱片圆心
+    return html`<button
+      class="track-toggle arm ${this.tracklistOpen ? 'open' : ''}"
+      title=${title}
+      @click=${this._toggleTrackList}
+    >
+      <svg class="tonearm" viewBox="0 0 200 200" aria-hidden="true">
+        <g transform="rotate(45 10 10)">
+          <!-- 透明加宽点击热区，沿整支唱臂 -->
+          <path
+            d="M10 10 L84 10"
+            stroke="rgba(0,0,0,0)"
+            stroke-width="30"
+            stroke-linecap="round"
+            pointer-events="stroke"
+          />
+          <!-- 细长唱臂（支点 10 → 78） -->
+          <rect x="10" y="8.1" width="68" height="3.8" rx="1.9" fill="#f4f6fb" stroke="rgba(0,0,0,0.28)" stroke-width="0.7" />
+          <!-- 三角唱头 / 针头 -->
+          <path d="M72 4.2 L90 10 L72 15.8 Z" fill="#f4f6fb" stroke="rgba(0,0,0,0.28)" stroke-width="0.8" stroke-linejoin="round" />
+        </g>
+        <!-- 支点轴承座 -->
+        <circle cx="10" cy="10" r="9" fill="#f4f6fb" stroke="rgba(0,0,0,0.3)" stroke-width="1" />
+        <circle cx="10" cy="10" r="3.4" fill="#2a303e" />
+      </svg>
+    </button>`;
+  }
+
+  _trackPanel() {
+    if (!this.tracklistOpen) return nothing;
+    const list = player.getTrackList();
+    const songs = list.songs || [];
+    if (!songs.length) return nothing;
+    const currentId = this._song?.id;
+    return html`<div class="track-panel" @click=${(event) => event.stopPropagation()}>
+      <div class="track-panel-head">
+        <span class="track-panel-title" title=${list.title || ''}>
+          ${list.title || this.t('WIDGET_TRACKLIST')}
+        </span>
+        <button class="track-close" title=${this.t('WIDGET_CLOSE')} @click=${this._toggleTrackList}>
+          ×
+        </button>
+      </div>
+      <div class="track-items">
+        ${songs.map(
+    (song, index) => html`<button
+            class="track-item ${song.id === currentId ? 'current' : ''}"
+            title=${song.title || ''}
+            @click=${(event) => this._playFromList(event, index)}
+          >
+            <span class="track-item-index">${song.id === currentId ? '♪' : index + 1}</span>
+            <span class="track-item-name">${song.title || song.path || '-'}</span>
+          </button>`,
+  )}
+      </div>
+    </div>`;
+  }
+
+  /** 定时停止生效时，在卡片右上角（打开乐库图标左侧）显示剩余时间 / 剩余曲目数 */
+  _timerChip() {
+    const timer = this.playback.timer;
+    if (!timer || !timer.active) return nothing;
+    let text = '';
+    if (timer.type === 'tracks') {
+      text = `${timer.tracksLeft} ${this.t('TIMER_TRACK_UNIT')}`;
+    } else {
+      const seconds = Math.max(0, Math.ceil((timer.endsAt - Date.now()) / 1000));
+      const h = Math.floor(seconds / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      const s = seconds % 60;
+      text = h > 0
+        ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+        : `${m}:${String(s).padStart(2, '0')}`;
+    }
+    return html`<div
+      class="timer-chip"
+      title=${`${this.t('TIMER_TITLE')} · ${this.t('TIMER_REMAIN')} ${text}`}
+    >
+      ${ICON_TIMER}<span>${text}</span>
+    </div>`;
   }
 
   _controls(compact = false) {
-    if (!this.display.showControls) return nothing;
-    return html`
-      <div class="controls ${compact ? 'compact' : ''}">
-        <button class="ctrl" title=${this.t('WIDGET_PREV')} @click=${() => player.goTo(-1)}>
-          <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" /></svg>
-        </button>
-        <button
-          class="ctrl primary"
-          title=${this.playback.playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
-          @click=${() => player.togglePlay()}
-        >
-          ${this.playback.playing
-    ? html`<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z" /></svg>`
-    : html`<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>`}
-        </button>
-        <button class="ctrl" title=${this.t('WIDGET_NEXT')} @click=${() => player.goTo(1)}>
-          <svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z" /></svg>
-        </button>
-      </div>
-    `;
+    const mode = this.playback.mode || 'sequence';
+    const playing = this.playback.playing;
+    return html`<div class="controls ${compact ? 'compact' : ''}">
+      <button
+        class="ctrl mode"
+        title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_SEQUENCE')}
+        @click=${(event) => {
+    event.stopPropagation();
+    player.cycleMode();
+  }}
+      >
+        ${modeButtonInner(mode)}
+      </button>
+      <button
+        class="ctrl"
+        title=${this.t('WIDGET_PREV')}
+        @click=${(event) => {
+    event.stopPropagation();
+    player.goTo(-1);
+  }}
+      >
+        ${ICON_PREV}
+      </button>
+      <button
+        class="ctrl primary"
+        title=${playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
+        @click=${(event) => {
+    event.stopPropagation();
+    player.togglePlay();
+  }}
+      >
+        ${playing ? ICON_PAUSE : ICON_PLAY}
+      </button>
+      <button
+        class="ctrl"
+        title=${this.t('WIDGET_NEXT')}
+        @click=${(event) => {
+    event.stopPropagation();
+    player.goTo(1);
+  }}
+      >
+        ${ICON_NEXT}
+      </button>
+      <button
+        class="ctrl"
+        title=${this.t('WIDGET_REPLAY')}
+        @click=${(event) => {
+    event.stopPropagation();
+    player.restart();
+  }}
+      >
+        ${ICON_REPLAY}
+      </button>
+    </div>`;
   }
 
   _progress() {
     const duration = this.playback.duration || 0;
-    const current = this.playback.currentTime || 0;
-    return html`
-      <div class="progress-row">
-        <span>${formatDuration(current)}</span>
-        <input
-          class="progress"
-          type="range"
-          min="0"
-          max=${duration || 1}
-          step="1"
-          .value=${current}
-          @input=${(event) => player.seek(Number(event.target.value))}
-        />
-        <span>${formatDuration(duration)}</span>
-      </div>
-    `;
+    const current = Math.min(this.playback.currentTime || 0, duration || this.playback.currentTime || 0);
+    return html`<div class="progress-row" @click=${(event) => event.stopPropagation()}>
+      <span>${formatDuration(current)}</span>
+      <input
+        class="progress"
+        type="range"
+        min="0"
+        max=${duration || 1}
+        step="1"
+        .value=${current}
+        @input=${(event) => player.seek(Number(event.target.value))}
+      />
+      <span>${formatDuration(duration)}</span>
+    </div>`;
   }
 
-  _setupHint() {
-    return html`
-      <div class="setup">
-        <div class="setup-icon">${MUSIC_ICON}</div>
-        <div class="setup-title">${this.t('WIDGET_NOT_CONFIGURED')}</div>
-        <button class="setup-btn" @click=${this._openSettings}>${this.t('WIDGET_BTN_SETUP')}</button>
+  _controlsLayer(compact = false) {
+    if (!this.display.showControls) return nothing;
+    return html`<div class="controls-layer" @click=${(event) => event.stopPropagation()}>
+      ${compact ? nothing : this._progress()} ${this._controls(compact)}
+    </div>`;
+  }
+
+  /* ---------------------------- 歌词 ---------------------------- */
+
+  _lyricsBlock() {
+    if (!this.display.showLyrics) return nothing;
+    const lyr = this.playback.lyrics;
+    if (!lyr || lyr.status === 'idle') return nothing;
+    if (lyr.status === 'loading') {
+      return html`<div class="lyrics empty">${this.t('WIDGET_LYRICS_LOADING')}</div>`;
+    }
+    if (!lyr.lines || lyr.lines.length === 0) {
+      return html`<div class="lyrics empty">${this.t('WIDGET_NO_LYRICS')}</div>`;
+    }
+    const active = this._lyricIndex();
+    // 歌词窗口：2x4 横版预览两行；4x4 竖版按实际剩余空间完整滚动；1xfull 横排预览五行
+    const windowMode = this._size === '1xfull' ? 5 : this._size === '4x4' ? 'flow' : 2;
+    return html`<div class="lyrics preview" data-song=${lyr.songId} data-window=${windowMode}>
+      <div class="lyrics-inner">
+        ${lyr.lines.map(
+    (line, index) => html`<div
+            class="lyric-line ${index === active ? 'active' : ''} ${index < active ? 'past' : ''}"
+          >
+            ${line.text}
+          </div>`,
+  )}
       </div>
-    `;
+    </div>`;
+  }
+
+  _lyricIndex() {
+    const lyr = this.playback.lyrics;
+    if (!lyr || lyr.status !== 'ready' || !lyr.lines || lyr.lines.length === 0) return -1;
+    const time = this.playback.currentTime || 0;
+    if (lyr.synced) {
+      let active = -1;
+      for (let i = 0; i < lyr.lines.length; i += 1) {
+        if (lyr.lines[i].time <= time + 0.15) active = i;
+        else break;
+      }
+      return active;
+    }
+    const duration = this.playback.duration || 0;
+    if (duration > 0) {
+      const ratio = Math.max(0, Math.min(0.9999, time / duration));
+      return Math.floor(ratio * lyr.lines.length);
+    }
+    return -1;
+  }
+
+  _syncLyricScroll() {
+    const active = this._lyricIndex();
+    const songId = this.playback.lyrics?.songId || '';
+    if (active === this._lastLyricIndex && songId === this._lastLyricSong) return;
+    this._lastLyricIndex = active;
+    this._lastLyricSong = songId;
+    const root = this.renderRoot || this.shadowRoot;
+    const box = root?.querySelector('.lyrics');
+    if (!box) return;
+    const line = box.querySelector('.lyric-line.active');
+    if (!line) {
+      box.scrollTop = 0;
+      return;
+    }
+    const top = box.dataset.window === '2'
+      ? line.offsetTop
+      : line.offsetTop - box.clientHeight / 2 + line.clientHeight / 2;
+    const target = Math.max(0, top);
+    if (typeof box.scrollTo === 'function') {
+      box.scrollTo({ top: target, behavior: 'smooth' });
+    } else {
+      box.scrollTop = target;
+    }
+  }
+
+  updated() {
+    this._syncLyricScroll();
+  }
+
+  /* ---------------------------- 提示态 ---------------------------- */
+
+  _setupHint() {
+    return html`<div class="card plain" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      <div class="hint">
+        <div class="hint-icon">${MUSIC_ICON}</div>
+        <div class="hint-title">${this.t('WIDGET_NOT_CONFIGURED')}</div>
+        <button
+          class="setup-btn"
+          @click=${(event) => {
+    event.stopPropagation();
+    this._openSettings();
+  }}
+        >
+          ${this.t('WIDGET_BTN_SETUP')}
+        </button>
+      </div>
+    </div>`;
   }
 
   _emptyHint() {
-    return html`
-      <div class="empty">
-        <div class="setup-icon">${MUSIC_ICON}</div>
+    return html`<div class="card plain" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      ${this._openMainButton()}
+      <div class="hint">
+        <div class="hint-icon">${MUSIC_ICON}</div>
         <span>${this.t('WIDGET_NO_SONG')}</span>
-        <button class="text-btn" @click=${this._openMain}>${this.t('WIDGET_OPEN')}</button>
       </div>
-    `;
+    </div>`;
   }
 
-  render1x1() {
-    if (!this._configured) return this._setupHint();
-    if (!this._song) return this._emptyHint();
-    return html`
-      <div class="mini" @click=${this._handleCardClick}>
-        <div class="mini-cover">${this._cover(160)}</div>
-        <button
-          class="mini-play"
-          title=${this.playback.playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
-          @click=${(event) => {
-    event.stopPropagation();
-    player.togglePlay();
-  }}
-        >
-          ${this.playback.playing
-    ? html`<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z" /></svg>`
-    : html`<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>`}
-        </button>
+  /* ---------------------------- 各尺寸布局 ---------------------------- */
+
+  /** 封面区域：方形铺满可用空间；黑胶/碟片为居中的正方形舞台，唱臂覆盖在舞台上方 */
+  _artZone(size) {
+    const circular = this._artStyle !== 'square';
+    return html`<div class="art-zone">
+      <div class="art-stage ${circular ? 'circular' : 'square'}">
+        ${this._artwork(size)} ${this._trackToggle()}
       </div>
-    `;
+    </div>`;
   }
 
-  render1x2() {
-    return this.renderCompact('vertical');
+  _cardClass(size, extra = '') {
+    return `card size-${size} style-${this._artStyle} ${this.tracklistOpen ? 'tracklist-open' : ''} ${extra}`;
   }
 
-  render2x1() {
-    return this.renderCompact('horizontal');
-  }
-
-  renderCompact(layout) {
-    if (!this._configured) return this._setupHint();
-    if (!this._song) return this._emptyHint();
+  _meta(extraClass = '') {
     const song = this._song;
-    return html`
-      <div class="compact-layout ${layout}" @click=${this._handleCardClick}>
-        ${this._cover(200, 'small')}
-        <div class="compact-info">
-          <div class="title" title=${song.title || ''}>${song.title || '-'}</div>
-          <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
-          ${this._controls(true)}
+    return html`<div class="meta ${extraClass}">
+      <div class="title ${extraClass === 'big' ? 'big' : ''}" title=${song.title || ''}>
+        ${song.title || '-'}
+      </div>
+      <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
+      ${extraClass === 'big'
+    ? html`<div class="album" title=${song.album || ''}>${song.album || ''}</div>`
+    : nothing}
+    </div>`;
+  }
+
+  _renderStandard() {
+    return html`<div class="${this._cardClass('2x2')}" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      ${this._openMainButton()} ${this._timerChip()}
+      <div class="body standard-body">
+        ${this._artZone(320)}
+        ${this._meta()}
+      </div>
+      ${this._controlsLayer()}
+      ${this._trackPanel()}
+    </div>`;
+  }
+
+  _renderLarge(size) {
+    const showLyrics = this.display.showLyrics && LYRICS_SIZES.has(size);
+    return html`<div class="${this._cardClass(size)}" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      ${this._openMainButton()} ${this._timerChip()}
+      <div class="body row-body">
+        ${this._artZone(500)}
+        <div class="side">
+          ${this._meta('big')}
+          ${showLyrics ? this._lyricsBlock() : nothing}
         </div>
       </div>
-    `;
+      ${this._controlsLayer()}
+      ${this._trackPanel()}
+    </div>`;
   }
 
-  render2x2() {
-    if (!this._configured) return this._setupHint();
-    if (!this._song) return this._emptyHint();
-    const song = this._song;
-    return html`
-      <div class="standard" @click=${this._handleCardClick}>
-        ${this._cover(320)}
-        <div class="standard-info">
-          <div class="title" title=${song.title || ''}>${song.title || '-'}</div>
-          <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
-          ${this._progress()} ${this._controls()}
-        </div>
+  _renderFull() {
+    const showLyrics = this.display.showLyrics && LYRICS_SIZES.has('1xfull');
+    return html`<div class="${this._cardClass('1xfull')}" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      ${this._openMainButton()} ${this._timerChip()}
+      <div class="body full-body">
+        ${this._artZone(200)}
+        ${this._meta()}
+        ${showLyrics ? this._lyricsBlock() : nothing}
       </div>
-    `;
+      ${this._controlsLayer()}
+      ${this._trackPanel()}
+    </div>`;
   }
 
-  render2x4() {
-    return this.renderLarge();
-  }
-
-  render4x4() {
-    return this.renderLarge();
-  }
-
-  render1xfull() {
-    return this.renderCompact('horizontal');
-  }
-
-  renderLarge() {
-    if (!this._configured) return this._setupHint();
-    if (!this._song) return this._emptyHint();
-    const song = this._song;
-    return html`
-      <div class="large" @click=${this._handleCardClick}>
-        ${this._cover(500, 'large')}
-        <div class="large-info">
-          <div class="eyebrow">${this.t('APP_NAME')}</div>
-          <div class="title big" title=${song.title || ''}>${song.title || '-'}</div>
-          <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
-          <div class="album" title=${song.album || ''}>${song.album || ''}</div>
-          ${this._progress()}
-          <div class="large-bottom">
-            ${this._controls()}
-            <button class="text-btn" @click=${(event) => {
-    event.stopPropagation();
-    this._openMain();
-  }}>
-              ${this.t('WIDGET_OPEN')}
-            </button>
-          </div>
-        </div>
+  _renderCompact(layout) {
+    return html`<div class="${this._cardClass(layout === 'vertical' ? '1x2' : '2x1')}" @click=${this._handleCardClick}>
+      <div class="glass"></div>
+      ${this._openMainButton()} ${this._timerChip()}
+      <div class="body compact-body ${layout}">
+        ${this._artZone(160)}
+        ${this._meta()}
       </div>
-    `;
+      ${this._controlsLayer(true)}
+      ${this._trackPanel()}
+    </div>`;
+  }
+
+  _renderLegacyMini() {
+    return html`<div class="${this._cardClass('1x1')}" @click=${() => this._openMain()}>
+      <div class="glass"></div>
+      <div class="body standard-body">
+        <div class="art-zone">${this._artwork(160)}</div>
+      </div>
+    </div>`;
   }
 
   render() {
-    const size = this.spCtx?.widgetInfo?.gridSize || '2x2';
     const dark = this.spCtx?.darkMode ? 'dark' : '';
-    return html`
-      <div class="widget ${dark}">
-        ${size === '1x1' ? this.render1x1() : nothing}
-        ${size === '1x2' ? this.render1x2() : nothing}
-        ${size === '2x1' ? this.render2x1() : nothing}
-        ${size === '2x2' ? this.render2x2() : nothing}
-        ${size === '2x4' ? this.render2x4() : nothing}
-        ${size === '4x4' ? this.render4x4() : nothing}
-        ${size === '1xfull' ? this.render1xfull() : nothing}
-      </div>
-    `;
+    const size = this._size;
+    let content;
+    if (!this._configured) content = this._setupHint();
+    else if (!this._song) content = this._emptyHint();
+    else if (size === '1x2') content = this._renderCompact('vertical');
+    else if (size === '2x1') content = this._renderCompact('horizontal');
+    else if (size === '2x4' || size === '4x4') content = this._renderLarge(size);
+    else if (size === '1xfull') content = this._renderFull();
+    else if (size === '1x1') content = this._renderLegacyMini();
+    else content = this._renderStandard();
+
+    return html`<div class="widget ${dark}">${content}</div>`;
   }
 
   onDisconnected() {
@@ -285,39 +600,125 @@ export class Widget extends SunPanelWidgetElement {
       width: 100%;
       height: 100%;
     }
+    * {
+      box-sizing: border-box;
+    }
     .widget {
       width: 100%;
       height: 100%;
-      box-sizing: border-box;
       overflow: hidden;
-      color: #1f2937;
+      color: #fff;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
     }
-    .widget.dark {
-      color: #e8eaed;
+    .card {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      border-radius: var(--sp-widget-radius, 16px);
+      padding: 10px;
     }
-    .cover,
-    .cover-placeholder {
-      object-fit: cover;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #dbeafe, #ede9fe);
-      flex-shrink: 0;
+    .glass {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background: linear-gradient(150deg, rgba(15, 20, 32, 0.72), rgba(15, 20, 32, 0.52));
+      -webkit-backdrop-filter: blur(14px) saturate(1.15);
+      backdrop-filter: blur(14px) saturate(1.15);
     }
-    .dark .cover,
-    .dark .cover-placeholder {
-      background: linear-gradient(135deg, #2b3a55, #3b2f5e);
-    }
-    .cover-placeholder {
+    .card.plain {
       display: flex;
       align-items: center;
       justify-content: center;
-      color: rgba(59, 130, 246, 0.55);
     }
-    .dark .cover-placeholder {
-      color: rgba(147, 197, 253, 0.5);
+    .body {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      min-width: 0;
+      /* 作为尺寸容器，供标题 / 歌词字号按卡片实际空间自适应 */
+      container-type: size;
     }
-    .cover-placeholder.hidden {
-      display: none;
+    .standard-body {
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row-body {
+      flex-direction: row;
+      align-items: center;
+      gap: 14px;
+    }
+    .full-body {
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      padding-right: 26px;
+    }
+    .compact-body {
+      align-items: center;
+      gap: 6px;
+    }
+    .compact-body.vertical {
+      flex-direction: column;
+      justify-content: center;
+      text-align: center;
+    }
+    .compact-body.horizontal {
+      flex-direction: row;
+    }
+    .meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: opacity 0.18s ease;
+    }
+    .standard-body .meta {
+      flex-shrink: 0;
+      padding: 0 2px 2px;
+    }
+    .row-body .side {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 8px;
+      gap: clamp(6px, 2.6cqh, 12px);
+      padding: 14px 20px 12px 0;
+    }
+    .size-2x4 .side {
+      gap: 6px;
+      gap: clamp(5px, 3cqh, 9px);
+      padding: 10px 18px 8px 0;
+    }
+    .size-4x4 .side {
+      gap: 10px;
+      gap: clamp(8px, 3cqh, 14px);
+      padding: 16px 20px 16px 0;
+    }
+    .row-body .meta {
+      gap: 4px;
+    }
+    .size-2x4 .meta {
+      gap: 2px;
+    }
+    .full-body .meta {
+      flex: 0 1 25%;
+      gap: 4px;
+    }
+    .compact-body .meta {
+      flex: 1;
+    }
+    .compact-body.vertical .meta {
+      flex: 0 0 auto;
+      width: 100%;
+      align-items: center;
+      text-align: center;
     }
     .title {
       font-size: 14px;
@@ -326,266 +727,824 @@ export class Widget extends SunPanelWidgetElement {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
     }
     .title.big {
       font-size: 20px;
+      font-size: clamp(19px, 11.5cqh, 23px);
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      text-overflow: clip;
+      text-wrap: balance;
+    }
+    .size-4x4 .title.big {
+      font-size: 28px;
+      font-size: clamp(24px, 7.4cqh, 34px);
+    }
+    .full-body .title {
+      font-size: 17px;
+      font-size: clamp(16px, 9.4cqh, 22px);
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      text-overflow: clip;
+      text-wrap: balance;
+    }
+    .compact-body .title {
+      font-size: 12px;
     }
     .artist,
     .album {
       font-size: 12px;
-      opacity: 0.7;
+      color: rgba(255, 255, 255, 0.74);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    }
+    .compact-body .artist {
+      font-size: 11px;
+    }
+    .row-body .artist,
+    .row-body .album {
+      font-size: 12px;
+      font-size: clamp(12px, 4cqh, 15px);
+    }
+    .size-2x4 .artist,
+    .size-2x4 .album {
+      font-size: 12px;
+      font-size: clamp(11.5px, 6.8cqh, 13px);
+    }
+    .full-body .artist {
+      font-size: 12px;
+      font-size: clamp(12px, 6.8cqh, 15px);
+    }
+    /* 紧凑布局竖排时 .meta 为居中对齐，不设 max-width 会让 nowrap 文本按内容宽度溢出 */
+    .compact-body .title,
+    .compact-body .artist {
+      max-width: 100%;
+    }
+    .art-zone {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+      min-height: 0;
+      /* 作为尺寸容器，唱臂舞台可用 cqmin 取封面区域短边，始终为正方形 */
+      container-type: size;
+    }
+    .art-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
+    }
+    /* 黑胶/碟片舞台取短边；2x4、4x4 左侧栏与通栏布局下方形封面也按短边居中 */
+    .art-stage.circular,
+    .row-body .art-stage {
+      width: 100cqmin;
+      height: 100cqmin;
+      flex-shrink: 0;
+    }
+    .standard-body .art-zone {
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+    }
+    .row-body .art-zone {
+      width: 42%;
+      max-width: 230px;
+      height: 100%;
+      flex-shrink: 0;
+    }
+    .size-4x4 .row-body .art-zone {
+      max-width: 280px;
+    }
+    .full-body .art-zone,
+    .compact-body .art-zone {
+      width: 64px;
+      height: 64px;
+      flex-shrink: 0;
+    }
+    .full-body .art-zone {
+      width: 64px;
+      width: clamp(64px, 38cqh, 92px);
+      height: 64px;
+      height: clamp(64px, 38cqh, 92px);
+    }
+    .compact-body.vertical .art-zone {
+      width: 72px;
+      height: 72px;
+    }
+    .artwork {
+      position: relative;
+      flex-shrink: 0;
+    }
+    .artwork.square {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      border-radius: 2px;
+      background: linear-gradient(135deg, #27324a, #3a2f55);
+    }
+    .row-body .artwork.square {
+      width: 100%;
+      height: 100%;
+    }
+    .artwork.square img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .cover-placeholder {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: rgba(255, 255, 255, 0.62);
+      width: 100%;
+      height: 100%;
+    }
+    .cover-placeholder svg {
+      width: 42%;
+      height: 42%;
+      max-width: 44px;
+      max-height: 44px;
+    }
+    .artwork.square .cover-placeholder.fallback {
+      display: none;
+    }
+    .artwork.square .cover-placeholder.fallback.show {
+      display: flex;
+    }
+    .artwork.vinyl,
+    .artwork.disc {
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      overflow: hidden;
+      background: repeating-radial-gradient(
+        circle at 50% 50%,
+        #0e0e11 0 2px,
+        #1a1a1f 2px 3px,
+        #0f0f12 3px 5px
+      );
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      animation: zm-spin 22s linear infinite;
+      animation-play-state: paused;
+    }
+    .artwork.vinyl.playing,
+    .artwork.disc.playing {
+      animation-play-state: running;
+    }
+    .artwork.vinyl::after,
+    .artwork.disc::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      pointer-events: none;
+      background: conic-gradient(
+        from 30deg,
+        rgba(255, 255, 255, 0.12),
+        rgba(255, 255, 255, 0) 20%,
+        rgba(255, 255, 255, 0.06) 46%,
+        rgba(255, 255, 255, 0) 70%,
+        rgba(255, 255, 255, 0.1)
+      );
+    }
+    .artwork.vinyl .vinyl-cover {
+      position: relative;
+      z-index: 1;
+      width: 64%;
+      height: 64%;
+      border-radius: 50%;
+      object-fit: cover;
+      border: 2px solid rgba(0, 0, 0, 0.45);
+      box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.32);
+    }
+    .artwork.vinyl .vinyl-fallback {
+      display: none;
+      position: relative;
+      z-index: 1;
+      width: 64%;
+      height: 64%;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #3b4a6b, #5b4a86);
+    }
+    .artwork.vinyl .vinyl-fallback.show {
+      display: flex;
+    }
+    .artwork.disc .disc-center {
+      position: relative;
+      z-index: 1;
+      width: 34%;
+      height: 34%;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #f6d365, #f08a5d 60%, #d9644a);
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.3);
+    }
+    .artwork.disc .disc-label {
+      color: #2a1608;
+      font-weight: 700;
+      font-size: 18px;
+      line-height: 1;
+      max-width: 72%;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .eyebrow {
+    @keyframes zm-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .artwork.vinyl,
+      .artwork.disc {
+        animation: none;
+      }
+    }
+    .track-toggle {
+      position: absolute;
+      left: 2px;
+      top: 2px;
+      z-index: 4;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: rgba(12, 14, 22, 0.55);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+      transition: transform 0.35s ease, background 0.15s ease, filter 0.15s ease;
+    }
+    .track-toggle svg {
+      width: 16px;
+      height: 16px;
+    }
+    /* 方形封面：贴住封面左上角的小三角符号（透明热区 26px，三角视觉紧贴边角），尖端水平朝右，展开时旋转朝下 */
+    .track-toggle.tri {
+      left: 0;
+      top: 0;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 0;
+      background: transparent;
+      overflow: visible;
+      pointer-events: auto;
+      align-items: flex-start;
+      justify-content: flex-start;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      transform-origin: 50% 50%;
+      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+      transition: transform 0.3s cubic-bezier(0.34, 1.2, 0.64, 1), filter 0.15s ease;
+    }
+    .track-toggle.tri svg {
+      width: 18px;
+      height: 18px;
+      display: block;
+      overflow: visible;
+    }
+    .track-toggle.tri:hover {
+      background: transparent;
+      filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.55)) brightness(1.1);
+    }
+    .track-toggle.tri.open {
+      transform: rotate(90deg);
+    }
+    /* 黑胶/碟片：整支唱臂覆盖在唱片上方，针头搭在纹路上；按钮本身不拦截点击，只有唱臂可点 */
+    .track-toggle.arm {
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 0;
+      background: transparent;
+      display: block;
+      pointer-events: none;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      transform-origin: 5% 5%;
+      transition: transform 0.4s cubic-bezier(0.34, 1.2, 0.64, 1);
+      filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.45));
+    }
+    .track-toggle.arm svg,
+    .track-toggle.arm .tonearm {
+      width: 100%;
+      height: 100%;
+      display: block;
+      overflow: visible;
+    }
+    .track-toggle.arm svg g,
+    .track-toggle.arm svg circle,
+    .track-toggle.arm svg rect,
+    .track-toggle.arm svg path {
+      pointer-events: visiblePainted;
+    }
+    .track-toggle.arm:hover {
+      background: transparent;
+      filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.5)) brightness(1.12);
+    }
+    .track-toggle.arm.open {
+      transform: rotate(-42deg);
+    }
+    .size-1x2 .track-toggle.tri,
+    .size-2x1 .track-toggle.tri,
+    .size-1xfull .track-toggle.tri {
+      width: 22px;
+      height: 22px;
+    }
+    .size-1x2 .track-toggle.tri svg,
+    .size-2x1 .track-toggle.tri svg,
+    .size-1xfull .track-toggle.tri svg {
+      width: 15px;
+      height: 15px;
+    }
+    .timer-chip {
+      position: absolute;
+      top: 8px;
+      right: 42px;
+      z-index: 5;
+      height: 22px;
+      padding: 0 8px 0 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border-radius: 11px;
+      background: rgba(12, 14, 22, 0.62);
+      color: #fff;
       font-size: 11px;
-      letter-spacing: 2px;
-      opacity: 0.5;
-      text-transform: uppercase;
+      font-weight: 600;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      pointer-events: none;
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    }
+    .timer-chip svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+    .size-1x2 .timer-chip,
+    .size-2x1 .timer-chip,
+    .size-1xfull .timer-chip {
+      top: 6px;
+      right: 34px;
+      height: 19px;
+      padding: 0 6px 0 4px;
+      gap: 3px;
+      font-size: 9px;
+      border-radius: 10px;
+    }
+    .size-1x2 .timer-chip svg,
+    .size-2x1 .timer-chip svg,
+    .size-1xfull .timer-chip svg {
+      width: 11px;
+      height: 11px;
+    }
+    .open-main {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 5;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      overflow: hidden;
+      background: rgba(12, 14, 22, 0.55);
+      cursor: pointer;
+      opacity: 0.86;
+      transition: opacity 0.15s ease, transform 0.15s ease;
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+    }
+    .open-main img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .open-main:hover {
+      opacity: 1;
+      transform: scale(1.05);
+    }
+    .size-1x2 .open-main,
+    .size-2x1 .open-main,
+    .size-1xfull .open-main {
+      width: 22px;
+      height: 22px;
+      top: 6px;
+      right: 6px;
+    }
+    .controls-layer {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 3;
+      padding: 8px 10px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      /* 接近不透明的深色渐变 + 毛玻璃：悬停时盖住下方文字，避免歌词/标题透出造成杂乱 */
+      background: linear-gradient(
+        to top,
+        rgba(6, 8, 14, 0.96) 0%,
+        rgba(6, 8, 14, 0.93) 70%,
+        rgba(6, 8, 14, 0.72) 88%,
+        rgba(6, 8, 14, 0) 100%
+      );
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
+      opacity: 0;
+      transform: translateY(6px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    .card:hover .controls-layer,
+    .controls-layer:focus-within {
+      opacity: 1;
+      transform: none;
+      pointer-events: auto;
+    }
+    /* 桌面端悬停时：被控制条覆盖的标题/歌手与 2x4 歌词一并淡出，避免文字被渐变边缘截断 */
+    @media (hover: hover) {
+      .card:hover .standard-body .meta,
+      .card:hover .compact-body .meta,
+      .card:hover .full-body .meta {
+        opacity: 0;
+      }
+      .size-2x4:hover .lyrics {
+        opacity: 0;
+      }
+    }
+    @media (hover: none) {
+      .controls-layer {
+        opacity: 1;
+        transform: none;
+        pointer-events: auto;
+      }
+      .card .standard-body .meta,
+      .card .compact-body .meta,
+      .card .full-body .meta {
+        opacity: 0;
+      }
+      .size-2x4 .lyrics {
+        opacity: 0;
+      }
     }
     .controls {
       display: flex;
       align-items: center;
-      gap: 10px;
+      justify-content: center;
+      gap: 6px;
     }
     .ctrl {
-      width: 32px;
-      height: 32px;
+      position: relative;
+      width: 30px;
+      height: 30px;
+      padding: 0;
       border: none;
       border-radius: 50%;
-      background: rgba(59, 130, 246, 0.1);
-      color: #2563eb;
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      padding: 0;
       transition: background 0.15s ease, transform 0.15s ease;
     }
-    .dark .ctrl {
-      background: rgba(96, 165, 250, 0.15);
-      color: #93c5fd;
-    }
     .ctrl:hover {
-      background: rgba(59, 130, 246, 0.22);
+      background: rgba(255, 255, 255, 0.24);
       transform: translateY(-1px);
     }
     .ctrl.primary {
-      width: 38px;
-      height: 38px;
-      background: #2563eb;
-      color: #fff;
-    }
-    .dark .ctrl.primary {
+      width: 34px;
+      height: 34px;
       background: #3b82f6;
     }
-    .ctrl svg {
-      width: 18px;
-      height: 18px;
-      fill: currentColor;
+    .ctrl.primary:hover {
+      background: #2563eb;
     }
-    .ctrl.compact {
+    .ctrl svg {
+      width: 16px;
+      height: 16px;
+    }
+    .ctrl.mode svg {
+      width: 15px;
+      height: 15px;
+    }
+    .mode-badge {
+      position: absolute;
+      right: 2px;
+      bottom: 1px;
+      font-size: 8px;
+      line-height: 1;
+      font-weight: 700;
+      color: #fff;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+    }
+    .controls.compact {
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+    .controls.compact .ctrl {
+      width: 22px;
+      height: 22px;
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .controls.compact .ctrl svg {
+      width: 12px;
+      height: 12px;
+    }
+    .controls.compact .ctrl.primary {
       width: 26px;
       height: 26px;
     }
-    .ctrl.compact.primary {
-      width: 30px;
-      height: 30px;
-    }
-    .ctrl.compact svg {
-      width: 14px;
-      height: 14px;
+    .controls.compact .mode-badge {
+      font-size: 7px;
+      right: 0;
+      bottom: 0;
     }
     .progress-row {
       display: flex;
       align-items: center;
       gap: 6px;
       font-size: 10px;
-      opacity: 0.75;
+      color: rgba(255, 255, 255, 0.75);
+    }
+    .progress-row span {
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
     }
     .progress {
       flex: 1;
       min-width: 0;
       height: 4px;
-      accent-color: #2563eb;
+      accent-color: #60a5fa;
       cursor: pointer;
     }
-    .mini,
-    .compact-layout,
-    .standard,
-    .large {
-      width: 100%;
-      height: 100%;
-      box-sizing: border-box;
-      overflow: hidden;
-    }
-    .mini {
+    .lyrics {
       position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .mini-cover {
-      width: 78%;
-      aspect-ratio: 1;
-      max-height: 78%;
-    }
-    .mini-cover .cover,
-    .mini-cover .cover-placeholder {
-      width: 100%;
-      height: 100%;
-    }
-    .mini-play {
-      position: absolute;
-      right: 8px;
-      bottom: 8px;
-      width: 34px;
-      height: 34px;
-      border: none;
-      border-radius: 50%;
-      background: rgba(37, 99, 235, 0.92);
-      color: #fff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-    }
-    .mini-play svg {
-      width: 18px;
-      height: 18px;
-      fill: currentColor;
-    }
-    .compact-layout {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 8px;
-    }
-    .compact-layout.vertical {
-      flex-direction: column;
-      justify-content: center;
-      text-align: center;
-    }
-    .compact-layout.vertical .cover-placeholder.small,
-    .compact-layout.vertical .cover.small {
-      width: 72px;
-      height: 72px;
-    }
-    .compact-layout.horizontal .cover-placeholder.small,
-    .compact-layout.horizontal .cover.small {
-      width: 62px;
-      height: 62px;
-    }
-    .compact-info {
-      flex: 1;
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .compact-layout.vertical .controls {
-      justify-content: center;
-    }
-    .standard {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      padding: 10px;
-    }
-    .standard > .cover,
-    .standard > .cover-placeholder {
-      width: 100%;
       flex: 1;
       min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+      scroll-behavior: smooth;
+      transition: opacity 0.18s ease;
+      -webkit-mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 82%, transparent);
+      mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 82%, transparent);
     }
-    .standard-info {
+    /* 歌词预览窗口：2x4 / 4x4 只显示当前行与下一行；1xfull 显示五行；字号随卡片高度自适应 */
+    .lyrics.preview {
+      flex: none;
+      -webkit-mask-image: none;
+      mask-image: none;
+    }
+    .lyrics.preview[data-window='2'] {
+      height: calc(2 * 1.42em);
+    }
+    .lyrics.preview[data-window='5'] {
+      flex: 1;
+      min-width: 0;
+      height: calc(5 * 1.5em);
+      align-self: center;
+    }
+    /* 4x4 竖版：不限制行数，占满标题区以外的剩余高度，按实际空间显示并居中滚动当前行 */
+    .lyrics.preview[data-window='flow'] {
+      flex: 1;
+      min-height: 0;
+      align-self: stretch;
+      -webkit-mask-image: linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);
+      mask-image: linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);
+    }
+    .lyrics.preview .lyrics-inner {
+      gap: 0;
+      padding: 0 0 30%;
+    }
+    .lyrics.preview[data-window='flow'] .lyrics-inner {
+      padding: 65% 0 72%;
+    }
+    .size-2x4 .lyrics {
+      font-size: 18px;
+      font-size: clamp(15px, 9.8cqh, 20px);
+    }
+    .size-4x4 .lyrics {
+      font-size: 19px;
+      font-size: clamp(17px, 5.2cqh, 24px);
+    }
+    .size-1xfull .lyrics {
+      font-size: 15px;
+      font-size: clamp(14px, 8.6cqh, 18px);
+    }
+    .lyrics.empty {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.55);
+      -webkit-mask-image: none;
+      mask-image: none;
+    }
+    .lyrics-inner {
       display: flex;
       flex-direction: column;
       gap: 6px;
-      flex-shrink: 0;
+      padding: 38% 0;
     }
-    .large {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      padding: 14px;
+    .lyric-line {
+      font-size: inherit;
+      line-height: 1.42;
+      color: rgba(255, 255, 255, 0.5);
+      text-align: left;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+      transition: color 0.2s ease, transform 0.2s ease;
+      transform-origin: left center;
     }
-    .large > .cover,
-    .large > .cover-placeholder {
-      width: 42%;
-      max-width: 220px;
-      height: 80%;
+    .lyrics[data-window='5'] .lyric-line {
+      line-height: 1.5;
     }
-    .large-info {
-      flex: 1;
-      min-width: 0;
+    .lyric-line.past {
+      color: rgba(255, 255, 255, 0.34);
+    }
+    .lyric-line.active {
+      color: #fff;
+      font-weight: 600;
+      transform: scale(1.04);
+    }
+    .lyrics.preview .lyric-line.active {
+      transform: none;
+    }
+    .track-panel {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      z-index: 6;
+      width: max-content;
+      max-width: min(94%, 360px);
+      min-width: 62%;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
+      padding: 10px;
+      background: rgba(9, 11, 18, 0.94);
+      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(14px);
+      border-radius: 0 12px 12px 0;
+      box-shadow: 8px 0 24px rgba(0, 0, 0, 0.4);
+      animation: zm-slide-in 0.2s ease;
     }
-    .large-bottom {
+    @keyframes zm-slide-in {
+      from {
+        transform: translateX(-8px);
+        opacity: 0.4;
+      }
+      to {
+        transform: none;
+        opacity: 1;
+      }
+    }
+    .track-panel-head {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
+      gap: 6px;
+      flex-shrink: 0;
     }
-    .text-btn {
+    .track-panel-title {
+      flex: 1;
+      font-size: 12px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .track-close {
+      border: none;
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .track-items {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding-right: 2px;
+      scrollbar-width: thin;
+    }
+    .track-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       border: none;
       background: transparent;
-      color: #2563eb;
-      font-size: 12px;
+      color: rgba(255, 255, 255, 0.78);
+      padding: 5px 6px;
+      border-radius: 6px;
       cursor: pointer;
-      padding: 4px;
+      text-align: left;
+      font-size: 12px;
+      line-height: 1.3;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
-    .dark .text-btn {
+    .track-item:hover {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+    }
+    .track-item.current {
+      color: #93c5fd;
+      font-weight: 600;
+    }
+    .track-item-index {
+      width: 16px;
+      text-align: center;
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.45);
+      flex-shrink: 0;
+    }
+    .track-item.current .track-item-index {
       color: #93c5fd;
     }
-    .setup,
-    .empty {
-      width: 100%;
-      height: 100%;
+    .track-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 260px;
+    }
+    .hint {
+      position: relative;
+      z-index: 1;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       gap: 8px;
       text-align: center;
+      width: 100%;
+      height: 100%;
       padding: 10px;
-      box-sizing: border-box;
       font-size: 12px;
+      color: rgba(255, 255, 255, 0.85);
     }
-    .setup-icon {
-      color: #60a5fa;
-      opacity: 0.8;
+    .hint-icon {
+      color: #93c5fd;
+      opacity: 0.9;
     }
-    .setup-icon svg {
-      width: 36px;
-      height: 36px;
+    .hint-icon svg {
+      width: 34px;
+      height: 34px;
       fill: currentColor;
-    }
-    .setup-title {
-      font-weight: 600;
     }
     .setup-btn {
       border: none;
-      background: #2563eb;
+      background: #3b82f6;
       color: #fff;
       border-radius: 6px;
       padding: 6px 14px;
       font-size: 12px;
       cursor: pointer;
     }
-    @media (max-width: 520px) {
-      .large {
-        gap: 10px;
-        padding: 10px;
-      }
-      .large > .cover,
-      .large > .cover-placeholder {
-        width: 34%;
-      }
+    .size-1x1 .art-zone {
+      width: 78%;
+      height: 78%;
     }
   `;
 }

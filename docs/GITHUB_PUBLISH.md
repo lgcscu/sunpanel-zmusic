@@ -31,11 +31,11 @@
 4. 打版本标签并推送，GitHub Actions 会自动构建并创建 Release：
 
    ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
+   git tag v1.1.0
+   git push origin v1.1.0
    ```
 
-5. 在 Actions 运行完成后，进入仓库 **Releases** 页面，确认 `lgcscu-001-1.0.0.zip` 已作为附件上传。
+5. 在 Actions 运行完成后，进入仓库 **Releases** 页面，确认 `lgcscu-001-1.1.0.zip` 已作为附件上传。
 
 ## 2. Sun-Panel 应用商店表单填写
 
@@ -48,7 +48,7 @@
 | 开源仓库地址 | `https://github.com/<USER>/sunpanel-zmusic` |
 | 反馈方式 | `lgcscu@qq.com`（如为他人代发布，请改为你的联系方式） |
 | 应用图集 | 上传 `docs/screenshots/` 下的 4 张 PNG |
-| 安装包 | 上传 GitHub Release 中的 `lgcscu-001-1.0.0.zip`，或 `packages/lgcscu-001-1.0.0.zip` |
+| 安装包 | 上传 GitHub Release 中的 `lgcscu-001-1.1.0.zip`，或 `packages/lgcscu-001-1.1.0.zip` |
 
 ## 3. 应用图集规格
 
@@ -56,10 +56,10 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `docs/screenshots/01-library.png` | 音乐库主页：最近添加、专辑、歌单、搜索 |
-| `docs/screenshots/02-widget.png` | 正在播放小部件：封面、进度、播放控制 |
-| `docs/screenshots/03-config.png` | 连接配置页：服务地址、播放地址、账号密码 |
-| `docs/screenshots/04-overview.png` | 功能总览：曲库、播放、小部件、隐私等 |
+| `docs/screenshots/01-library.png` | 音乐库主页：最近添加、去外框专辑、播放模式与定时停止 |
+| `docs/screenshots/02-widget.png` | 正在播放小部件：三种封面样式、唱针曲目清单、歌词与悬停控制 |
+| `docs/screenshots/03-config.png` | 连接配置页（封面样式与歌词选项）与透明壁纸主题适配 |
+| `docs/screenshots/04-overview.png` | 功能总览：曲库、播放、小部件、歌词、定时停止、隐私 |
 
 ## 4. 权限声明自查
 

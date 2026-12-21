@@ -2,6 +2,17 @@ import { SunPanelPageElement } from '@sun-panel/micro-app';
 import { html, nothing } from 'lit';
 import * as player from '../lib/player.js';
 import { subsonicCall, getCoverUrl, asArray, formatDuration } from '../lib/subsonic.js';
+import {
+  modeButtonInner,
+  MODE_LABEL_KEY,
+  MODE_ORDER,
+  ICON_PLAY,
+  ICON_PAUSE,
+  ICON_PREV,
+  ICON_NEXT,
+  ICON_REPLAY,
+  ICON_TIMER,
+} from '../lib/playback-ui.js';
 
 const TABS = [
   { key: 'newest', label: 'MAIN_TAB_NEWEST' },
@@ -26,6 +37,11 @@ export class MainPage extends SunPanelPageElement {
     query: { type: String, attribute: false },
     loading: { type: Boolean, attribute: false },
     error: { type: String, attribute: false },
+    modeMenuOpen: { type: Boolean, attribute: false },
+    timerMenuOpen: { type: Boolean, attribute: false },
+    timerCustomMinutes: { type: String, attribute: false },
+    timerClockValue: { type: String, attribute: false },
+    timerError: { type: String, attribute: false },
   };
 
   constructor() {
@@ -42,6 +58,11 @@ export class MainPage extends SunPanelPageElement {
     this.query = '';
     this.loading = false;
     this.error = '';
+    this.modeMenuOpen = false;
+    this.timerMenuOpen = false;
+    this.timerCustomMinutes = '';
+    this.timerClockValue = '';
+    this.timerError = '';
     this._unsubscribe = null;
   }
 
@@ -135,6 +156,8 @@ export class MainPage extends SunPanelPageElement {
       const result = await this._call('getAlbum', { id });
       const album = result.album || {};
       this.detail = {
+        kind: 'album',
+        id: album.id || id,
         title: album.name || this.t('MAIN_SECTION_ALBUMS'),
         subtitle: [album.artist, album.year].filter(Boolean).join(' · '),
         coverArt: album.coverArt,
@@ -157,6 +180,8 @@ export class MainPage extends SunPanelPageElement {
       const result = await this._call('getPlaylist', { id });
       const playlist = result.playlist || {};
       this.detail = {
+        kind: 'playlist',
+        id: playlist.id || id,
         title: playlist.name || this.t('MAIN_SECTION_PLAYLISTS'),
         subtitle: `${playlist.songCount || 0} ${this.t('MAIN_TRACK_COUNT')}`,
         coverArt: null,
@@ -193,21 +218,31 @@ export class MainPage extends SunPanelPageElement {
     }
   }
 
-  _listFor(_song) {
-    if (this.view === 'detail' && this.detail) return this.detail.songs;
-    if (this.tab === 'search' && this.searchResult) return this.searchResult.songs;
-    return this.songs;
+  _detailMeta() {
+    if (this.view !== 'detail' || !this.detail) return null;
+    if (this.detail.kind !== 'album' && this.detail.kind !== 'playlist') return null;
+    return {
+      type: this.detail.kind,
+      id: this.detail.id || '',
+      name: this.detail.title || '',
+    };
   }
 
   _playSong(song) {
-    const list = this._listFor(song);
+    if (this.view === 'detail' && this.detail) {
+      const list = this.detail.songs;
+      const index = list.findIndex((item) => item.id === song.id);
+      player.playQueue(list, Math.max(0, index), this._detailMeta());
+      return;
+    }
+    const list = this.tab === 'search' && this.searchResult ? this.searchResult.songs : this.songs;
     const index = list.findIndex((item) => item.id === song.id);
     player.playQueue(list, Math.max(0, index));
   }
 
   _playAll() {
     const list = this.view === 'detail' && this.detail ? this.detail.songs : this.songs;
-    if (list.length > 0) player.playQueue(list, 0);
+    if (list.length > 0) player.playQueue(list, 0, this._detailMeta());
   }
 
   _enqueueAll() {
@@ -374,10 +409,153 @@ export class MainPage extends SunPanelPageElement {
     return nothing;
   }
 
+  _timerText() {
+    const timer = this.playback.timer;
+    if (!timer || !timer.active) return '';
+    if (timer.type === 'tracks') return `${timer.tracksLeft} ${this.t('TIMER_TRACK_UNIT')}`;
+    const seconds = Math.max(0, Math.ceil((timer.endsAt - Date.now()) / 1000));
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  _timerStatusText() {
+    const timer = this.playback.timer;
+    if (!timer || !timer.active) return '';
+    if (timer.type === 'clock') return `${this.t('TIMER_AT')} ${timer.clock} · ${this.t('TIMER_REMAIN')} ${this._timerText()}`;
+    return `${this.t('TIMER_REMAIN')} ${this._timerText()}`;
+  }
+
+  _toggleTimerMenu() {
+    this.timerMenuOpen = !this.timerMenuOpen;
+    this.modeMenuOpen = false;
+    this.timerError = '';
+  }
+
+  _setTimerMinutes(minutes) {
+    player.setTimerMinutes(minutes);
+    this.timerMenuOpen = false;
+    this.timerError = '';
+  }
+
+  _setTimerCustomMinutes() {
+    const value = Number(this.timerCustomMinutes);
+    if (!Number.isFinite(value) || value < 1 || value > 600) {
+      this.timerError = this.t('TIMER_ERROR_MINUTES');
+      return;
+    }
+    this._setTimerMinutes(Math.round(value));
+  }
+
+  _setTimerTracks(count) {
+    player.setTimerTracks(count);
+    this.timerMenuOpen = false;
+    this.timerError = '';
+  }
+
+  _setTimerClock() {
+    if (!/^\d{2}:\d{2}$/.test(this.timerClockValue || '')) {
+      this.timerError = this.t('TIMER_ERROR_CLOCK');
+      return;
+    }
+    player.setTimerClock(this.timerClockValue);
+    this.timerMenuOpen = false;
+    this.timerError = '';
+  }
+
+  _timerMenu() {
+    const timer = this.playback.timer || {};
+    const presets = [15, 30, 60];
+    return html`
+      <div class="timer-menu" role="menu" @click=${(event) => event.stopPropagation()}>
+        <div class="timer-menu-title">${this.t('TIMER_MENU_TITLE')}</div>
+        ${timer.active
+    ? html`<div class="timer-status">
+              <span>${this._timerStatusText()}</span>
+              <button
+                class="timer-cancel"
+                @click=${() => {
+    player.clearTimer();
+    this.timerMenuOpen = false;
+  }}
+              >
+                ${this.t('TIMER_CANCEL')}
+              </button>
+            </div>`
+    : nothing}
+        <div class="timer-group-label">${this.t('TIMER_GROUP_TIME')}</div>
+        <div class="timer-options">
+          ${presets.map(
+    (m) => html`<button
+              class="timer-option ${timer.active && timer.type === 'minutes' && timer.minutes === m ? 'active' : ''}"
+              @click=${() => this._setTimerMinutes(m)}
+            >
+              ${m} ${this.t('TIMER_MINUTE_UNIT')}
+            </button>`,
+  )}
+        </div>
+        <div class="timer-custom">
+          <input
+            type="number"
+            min="1"
+            max="600"
+            step="1"
+            placeholder=${this.t('TIMER_CUSTOM_PLACEHOLDER')}
+            .value=${this.timerCustomMinutes}
+            @input=${(event) => {
+    this.timerCustomMinutes = event.target.value;
+  }}
+            @keydown=${(event) => {
+    if (event.key === 'Enter') this._setTimerCustomMinutes();
+  }}
+          />
+          <button @click=${() => this._setTimerCustomMinutes()}>${this.t('TIMER_APPLY')}</button>
+        </div>
+        <div class="timer-group-label">${this.t('TIMER_GROUP_TRACKS')}</div>
+        <div class="timer-options">
+          <button
+            class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 1 ? 'active' : ''}"
+            @click=${() => this._setTimerTracks(1)}
+          >
+            ${this.t('TIMER_TRACKS_CURRENT')}
+          </button>
+          <button
+            class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 3 ? 'active' : ''}"
+            @click=${() => this._setTimerTracks(3)}
+          >
+            ${this.t('TIMER_TRACKS_3')}
+          </button>
+          <button
+            class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 5 ? 'active' : ''}"
+            @click=${() => this._setTimerTracks(5)}
+          >
+            ${this.t('TIMER_TRACKS_5')}
+          </button>
+        </div>
+        <div class="timer-group-label">${this.t('TIMER_GROUP_CLOCK')}</div>
+        <div class="timer-custom">
+          <input
+            type="time"
+            .value=${this.timerClockValue}
+            @input=${(event) => {
+    this.timerClockValue = event.target.value;
+  }}
+          />
+          <button @click=${() => this._setTimerClock()}>${this.t('TIMER_APPLY')}</button>
+        </div>
+        ${this.timerError ? html`<div class="timer-error">${this.timerError}</div>` : nothing}
+        <div class="timer-hint">${this.t('TIMER_HINT')}</div>
+      </div>
+    `;
+  }
+
   _playerBar() {
     const song = this.playback.index >= 0 ? this.playback.queue[this.playback.index] : null;
     const cover = player.currentCoverUrl(120);
     const duration = this.playback.duration || (song ? song.duration : 0) || 0;
+    const mode = this.playback.mode || 'sequence';
     return html`
       <div class="player-bar">
         <div class="player-song">
@@ -389,17 +567,64 @@ export class MainPage extends SunPanelPageElement {
         </div>
         <div class="player-center">
           <div class="player-controls">
-            <button class="round" title=${this.t('SHUFFLE')} @click=${() => player.toggleShuffle()}>
-              ${this.playback.shuffle ? '⇄' : '⇆'}
+            <div class="mode-wrap">
+              <button
+                class="round"
+                title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_SEQUENCE')}
+                @click=${() => {
+    this.modeMenuOpen = !this.modeMenuOpen;
+  }}
+              >
+                ${modeButtonInner(mode)}
+              </button>
+              ${this.modeMenuOpen
+    ? html`<div class="mode-menu" role="menu">
+                    ${MODE_ORDER.map(
+    (item) => html`<button
+                        class="mode-item ${item === mode ? 'active' : ''}"
+                        role="menuitem"
+                        @click=${() => {
+    player.setMode(item);
+    this.modeMenuOpen = false;
+  }}
+                      >
+                        ${this.t(MODE_LABEL_KEY[item])}
+                      </button>`,
+  )}
+                  </div>`
+    : nothing}
+            </div>
+            <button class="round" title=${this.t('WIDGET_PREV')} @click=${() => player.goTo(-1)}>
+              ${ICON_PREV}
             </button>
-            <button class="round" title=${this.t('WIDGET_PREV')} @click=${() => player.goTo(-1)}>⏮</button>
-            <button class="round primary" title=${this.t('WIDGET_PLAY')} @click=${() => player.togglePlay()}>
-              ${this.playback.playing ? '❚❚' : '▶'}
+            <button
+              class="round primary"
+              title=${this.playback.playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
+              @click=${() => player.togglePlay()}
+            >
+              ${this.playback.playing ? ICON_PAUSE : ICON_PLAY}
             </button>
-            <button class="round" title=${this.t('WIDGET_NEXT')} @click=${() => player.goTo(1)}>⏭</button>
-            <button class="round" title=${this.t('REPEAT_OFF')} @click=${() => player.toggleRepeat()}>
-              ${this.playback.repeat === 'one' ? '🔂' : this.playback.repeat === 'all' ? '🔁' : '↻'}
+            <button class="round" title=${this.t('WIDGET_NEXT')} @click=${() => player.goTo(1)}>
+              ${ICON_NEXT}
             </button>
+            <button class="round" title=${this.t('WIDGET_REPLAY')} @click=${() => player.restart()}>
+              ${ICON_REPLAY}
+            </button>
+            <div class="timer-wrap">
+              <button
+                class="round timer ${this.playback.timer?.active ? 'active' : ''}"
+                title=${this.t('TIMER_TITLE')}
+                @click=${() => this._toggleTimerMenu()}
+              >
+                ${ICON_TIMER}
+              </button>
+              ${this.playback.timer?.active
+    ? html`<span class="timer-chip" title=${`${this.t('TIMER_TITLE')} · ${this._timerStatusText()}`}>
+                    ${this._timerText()}
+                  </span>`
+    : nothing}
+              ${this.timerMenuOpen ? this._timerMenu() : nothing}
+            </div>
           </div>
           <div class="player-progress">
             <span>${formatDuration(this.playback.currentTime)}</span>
@@ -546,19 +771,30 @@ export class MainPage extends SunPanelPageElement {
           .artist-card,
           .playlist-card {
             border: none;
-            background: var(--panel);
             border-radius: 10px;
-            padding: 10px;
             text-align: left;
             display: flex;
             flex-direction: column;
             gap: 5px;
             min-width: 0;
+            color: var(--fg);
+            cursor: pointer;
+          }
+          .album-card {
+            background: transparent;
+            padding: 2px;
+          }
+          .artist-card,
+          .playlist-card {
+            background: var(--panel);
+            padding: 10px;
+            -webkit-backdrop-filter: blur(10px);
+            backdrop-filter: blur(10px);
           }
           .album-cover {
             width: 100%;
             aspect-ratio: 1;
-            border-radius: 7px;
+            border-radius: 4px;
             overflow: hidden;
             background: linear-gradient(135deg, #dbeafe, #ede9fe);
           }
@@ -757,6 +993,8 @@ export class MainPage extends SunPanelPageElement {
             padding: 10px 16px;
             border-top: 1px solid var(--line);
             background: var(--panel);
+            -webkit-backdrop-filter: blur(12px);
+            backdrop-filter: blur(12px);
             flex-wrap: wrap;
           }
           .player-song {
@@ -789,6 +1027,7 @@ export class MainPage extends SunPanelPageElement {
             gap: 8px;
           }
           .round {
+            position: relative;
             border: none;
             border-radius: 50%;
             width: 28px;
@@ -799,12 +1038,231 @@ export class MainPage extends SunPanelPageElement {
             justify-content: center;
             font-size: 13px;
             background: transparent;
+            color: var(--fg);
+            cursor: pointer;
+          }
+          .round svg {
+            width: 15px;
+            height: 15px;
+          }
+          .round:hover {
+            background: rgba(127, 127, 127, 0.14);
           }
           .round.primary {
             background: #2563eb;
             color: #fff;
             width: 32px;
             height: 32px;
+          }
+          .round.primary:hover {
+            background: #1d4ed8;
+          }
+          .mode-wrap {
+            position: relative;
+            display: flex;
+          }
+          .mode-menu {
+            position: absolute;
+            bottom: 36px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 4px;
+            display: flex;
+            flex-direction: column;
+            min-width: 108px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+            z-index: 20;
+            -webkit-backdrop-filter: blur(14px);
+            backdrop-filter: blur(14px);
+          }
+          .mode-item {
+            border: none;
+            background: transparent;
+            color: var(--fg);
+            font-size: 12px;
+            padding: 6px 10px;
+            border-radius: 5px;
+            text-align: left;
+            cursor: pointer;
+            white-space: nowrap;
+          }
+          .mode-item:hover {
+            background: rgba(127, 127, 127, 0.14);
+          }
+          .mode-item.active {
+            color: #2563eb;
+            font-weight: 600;
+          }
+          .page.dark .mode-item.active {
+            color: #93c5fd;
+          }
+          .mode-badge {
+            position: absolute;
+            right: 4px;
+            bottom: 3px;
+            font-size: 8px;
+            font-weight: 700;
+            line-height: 1;
+          }
+          .timer-wrap {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+          }
+          .round.timer.active {
+            color: #2563eb;
+            background: rgba(37, 99, 235, 0.12);
+          }
+          .page.dark .round.timer.active {
+            color: #93c5fd;
+            background: rgba(147, 197, 253, 0.16);
+          }
+          .timer-chip {
+            font-size: 11px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            color: #2563eb;
+            background: rgba(37, 99, 235, 0.1);
+            border-radius: 10px;
+            padding: 2px 8px;
+            white-space: nowrap;
+            line-height: 1.4;
+          }
+          .page.dark .timer-chip {
+            color: #93c5fd;
+            background: rgba(147, 197, 253, 0.14);
+          }
+          .timer-menu {
+            position: absolute;
+            bottom: 36px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 248px;
+            max-width: calc(100vw - 32px);
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+            z-index: 21;
+            -webkit-backdrop-filter: blur(14px);
+            backdrop-filter: blur(14px);
+            color: var(--fg);
+          }
+          .timer-menu-title {
+            font-size: 13px;
+            font-weight: 600;
+          }
+          .timer-status {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 12px;
+            font-weight: 600;
+            color: #2563eb;
+            background: rgba(37, 99, 235, 0.1);
+            border-radius: 6px;
+            padding: 6px 8px;
+          }
+          .page.dark .timer-status {
+            color: #93c5fd;
+            background: rgba(147, 197, 253, 0.14);
+          }
+          .timer-cancel {
+            border: none;
+            background: transparent;
+            color: inherit;
+            font-size: 11px;
+            padding: 2px 4px;
+            cursor: pointer;
+            text-decoration: underline;
+            white-space: nowrap;
+          }
+          .timer-group-label {
+            font-size: 11px;
+            color: var(--muted);
+            margin-top: 2px;
+          }
+          .timer-options {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+          }
+          .timer-option {
+            border: 1px solid var(--line);
+            background: transparent;
+            color: var(--fg);
+            font-size: 12px;
+            padding: 5px 9px;
+            border-radius: 14px;
+            cursor: pointer;
+            white-space: nowrap;
+          }
+          .timer-option:hover {
+            background: rgba(127, 127, 127, 0.14);
+          }
+          .timer-option.active {
+            border-color: #2563eb;
+            color: #2563eb;
+            background: rgba(37, 99, 235, 0.08);
+            font-weight: 600;
+          }
+          .page.dark .timer-option.active {
+            border-color: #93c5fd;
+            color: #93c5fd;
+            background: rgba(147, 197, 253, 0.12);
+          }
+          .timer-custom {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+          }
+          .timer-custom input {
+            flex: 1;
+            min-width: 0;
+            height: 28px;
+            box-sizing: border-box;
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            background: transparent;
+            color: var(--fg);
+            font-size: 12px;
+            padding: 0 8px;
+            outline: none;
+          }
+          .timer-custom input:focus {
+            border-color: #2563eb;
+          }
+          .timer-custom button {
+            border: none;
+            height: 28px;
+            padding: 0 12px;
+            border-radius: 6px;
+            background: #2563eb;
+            color: #fff;
+            font-size: 12px;
+            cursor: pointer;
+            flex-shrink: 0;
+          }
+          .timer-custom button:hover {
+            background: #1d4ed8;
+          }
+          .timer-error {
+            font-size: 11px;
+            color: #dc2626;
+          }
+          .timer-hint {
+            font-size: 10px;
+            color: var(--muted);
+            line-height: 1.5;
           }
           .player-progress,
           .player-volume {
