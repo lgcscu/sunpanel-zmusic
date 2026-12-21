@@ -28,7 +28,7 @@
 | --- | --- |
 | ![连接配置](docs/screenshots/03-config.png) | ![功能总览](docs/screenshots/04-overview.png) |
 
-> 以上图片同时可用于 Sun-Panel 应用商店「应用图集」上传，均为 4:3 比例、1600×1200 PNG。更多界面截图见 [`docs/verification/`](docs/verification/)。
+> 以上图片同时可用于 Sun-Panel 应用商店「应用图集」上传，均为 4:3 比例、1600×1200 PNG。
 
 ## 卡片设置
 
@@ -53,7 +53,7 @@
 
 ### 方式一：导入现成安装包
 
-1. 前往本项目 [Releases](../../releases) 下载 `lgcscu-zmusic-<version>.zip`。
+1. 前往本项目 [Releases](https://github.com/lgcscu/sunpanel-zmusic/releases) 下载 `lgcscu-zmusic-<version>.zip`。
 2. 在 Sun-Panel 中导入该 zip，或通过应用商店安装。
 3. 添加「极音乐 · 正在播放」小部件，或从主页面打开「设置」。
 

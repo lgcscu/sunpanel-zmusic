@@ -16,7 +16,7 @@
 
 ### Fixed
 
-- 修复 `build/pack.js` 在全新环境（如 GitHub Actions 干净检出）下未自动创建 `packages/` 目录导致打包失败的问题；GitHub Release 现在可正常附带 zip 安装包。
+- 修复 `build/pack.js` 在全新环境（如 GitHub Actions 干净检出）下未自动创建 `packages/` 目录导致打包失败的问题。
 
 ## [1.2.0] - 2026-12-21
 
