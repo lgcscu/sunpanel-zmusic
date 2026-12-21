@@ -22,9 +22,9 @@ export default {
   author: 'lgcscu',
 
   // 应用唯一标识：必须与开发者中心创建应用时填的 MicroAppID 完全一致
-  microAppId: 'lgcscu-001',
+  microAppId: 'lgcscu-zmusic',
 
-  version: '1.2.0',
+  version: '1.3.0',
 
   entry: 'main.js',
 
