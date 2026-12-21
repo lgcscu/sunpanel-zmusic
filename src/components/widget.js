@@ -29,6 +29,7 @@ export class Widget extends SunPanelWidgetElement {
     timerCustomMinutes: { type: String, attribute: false },
     timerClockValue: { type: String, attribute: false },
     timerError: { type: String, attribute: false },
+    favToast: { type: String, attribute: false },
   };
 
   constructor() {
@@ -53,6 +54,9 @@ export class Widget extends SunPanelWidgetElement {
     this._docKeyHandler = null;
     this._randomPending = false;
     this._tickerRaf = 0;
+    this.favToast = '';
+    this._favPending = false;
+    this._favToastTimer = 0;
   }
 
   onInitialized() {
@@ -128,6 +132,34 @@ export class Widget extends SunPanelWidgetElement {
     this.tracklistOpen = false;
   }
 
+  /** 点击封面：切换当前歌曲红心（Subsonic star / unstar），成功后同步极音乐曲库收藏状态 */
+  async _toggleFavorite(event) {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    if (this._favPending) return;
+    this._favPending = true;
+    try {
+      const result = await player.toggleCurrentStarred();
+      if (result?.ok) {
+        this._showFavToast(this.t(result.starred ? 'WIDGET_FAVORITE_DONE' : 'WIDGET_FAVORITE_UNDONE'));
+      } else {
+        const reason = result?.error ? `：${result.error}` : '';
+        this._showFavToast(`${this.t('WIDGET_FAVORITE_FAIL')}${reason}`);
+      }
+    } finally {
+      this._favPending = false;
+    }
+  }
+
+  _showFavToast(text) {
+    this.favToast = text;
+    if (this._favToastTimer) clearTimeout(this._favToastTimer);
+    this._favToastTimer = setTimeout(() => {
+      this._favToastTimer = 0;
+      this.favToast = '';
+    }, 2200);
+  }
+
   _onCoverError(event) {
     event.target.style.display = 'none';
     const next = event.target.nextElementSibling;
@@ -137,7 +169,6 @@ export class Widget extends SunPanelWidgetElement {
   /* ---------------------------- 封面 / 唱片 ---------------------------- */
 
   _artwork(size) {
-    const song = this._song;
     const style = this._artStyle;
     const url = this.display.showCover ? player.currentCoverUrl(size) : '';
     const spin = this.playback.playing ? 'playing' : '';
@@ -158,10 +189,10 @@ export class Widget extends SunPanelWidgetElement {
     }
 
     if (style === 'disc') {
-      const label = (song?.album || song?.title || '♪').trim().slice(0, 1) || '♪';
+      // 纯黑胶唱片：中心固定显示极音乐应用图标（圆形裁切填充），不再显示歌曲文字
       return html`<div class="artwork disc ${spin}">
         <div class="disc-center">
-          <div class="disc-label">${label}</div>
+          <img class="disc-logo" src=${APP_ICON} alt="" />
         </div>
       </div>`;
     }
@@ -765,6 +796,44 @@ export class Widget extends SunPanelWidgetElement {
     return -1;
   }
 
+  /**
+   * 歌词逐句单行显示：若当前窗口内某一句超过歌词区宽度，等比缩小字号，保证整句在一行内显示完。
+   * 只测量当前显示窗口内的行（2×4 为当前行 + 下一行；4×4 为当前行前后各两行），
+   * 避免曲库里个别超长句把整首歌的歌词字号都拖小。
+   */
+  _fitLyrics() {
+    const root = this.renderRoot || this.shadowRoot;
+    const boxes = root?.querySelectorAll('.lyrics.preview:not(.ticker)');
+    if (!boxes || !boxes.length) return;
+    boxes.forEach((box) => {
+      box.style.fontSize = '';
+      const inner = box.querySelector('.lyrics-inner');
+      const avail = box.clientWidth;
+      if (!inner || !avail) return;
+      const lines = [...inner.querySelectorAll('.lyric-line')];
+      if (!lines.length) return;
+      let scope = lines;
+      const activeEl = inner.querySelector('.lyric-line.active');
+      if (box.dataset.window === '2') {
+        const idx = activeEl ? lines.indexOf(activeEl) : 0;
+        scope = lines.slice(Math.max(0, idx), Math.max(0, idx) + 2);
+      } else if (activeEl) {
+        const idx = lines.indexOf(activeEl);
+        scope = lines.slice(Math.max(0, idx - 2), idx + 3);
+      }
+      let maxWidth = 0;
+      scope.forEach((line) => {
+        if (line.scrollWidth > maxWidth) maxWidth = line.scrollWidth;
+      });
+      if (maxWidth > avail) {
+        const base = parseFloat(window.getComputedStyle(box).fontSize) || 0;
+        if (base > 0) {
+          box.style.fontSize = `${((base * avail) / maxWidth * 0.98).toFixed(2)}px`;
+        }
+      }
+    });
+  }
+
   _syncLyricScroll() {
     const active = this._lyricIndex();
     const songId = this.playback.lyrics?.songId || '';
@@ -795,6 +864,7 @@ export class Widget extends SunPanelWidgetElement {
     // 必须调用父类：SDK 在 updated 中对比 spCtx 并触发
     // onWidgetInfoChanged / onDarkModeChanged / onLanguageChanged
     super.updated(changedProperties);
+    this._fitLyrics();
     this._syncLyricScroll();
     this._syncTimerPopover();
     this._ensureTicker();
@@ -881,9 +951,30 @@ export class Widget extends SunPanelWidgetElement {
   /** 封面区域：方形铺满可用空间；黑胶/碟片为居中的正方形舞台，唱臂覆盖在舞台上方 */
   _artZone(size) {
     const circular = this._artStyle !== 'square';
+    const starred = Boolean(this._song?.starred);
+    const favTitle = this.t(starred ? 'WIDGET_FAVORITE_REMOVE' : 'WIDGET_FAVORITE_ADD');
     return html`<div class="art-zone">
       <div class="art-stage ${circular ? 'circular' : 'square'}">
-        ${this._artwork(size)} ${this._trackToggle()}
+        <div
+          class="art-hit ${starred ? 'starred' : ''}"
+          role="button"
+          tabindex="0"
+          title=${favTitle}
+          aria-label=${favTitle}
+          @click=${this._toggleFavorite}
+          @keydown=${(event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      this._toggleFavorite(event);
+    }
+  }}
+        >
+          ${this._artwork(size)}
+          <span class="fav-badge ${starred ? 'starred' : ''} ${this._favPending ? 'pending' : ''}" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+          </span>
+        </div>
+        ${this._trackToggle()}
       </div>
     </div>`;
   }
@@ -983,8 +1074,10 @@ export class Widget extends SunPanelWidgetElement {
     </div>`;
   }
 
-  _renderCompact(layout) {
-    return html`<div class="${this._cardClass(layout === 'vertical' ? '1x2' : '2x1')}" @click=${this._handleCardClick}>
+  _renderCompact(size) {
+    // Sun-Panel 尺寸定义为「行×列」：1x2 = 1 行 2 列（横版），2x1 = 2 行 1 列（竖版）
+    const layout = size === '1x2' ? 'horizontal' : 'vertical';
+    return html`<div class="${this._cardClass(size)}" @click=${this._handleCardClick}>
       <div class="glass"></div>
       ${this._openMainButton()} ${this._timerChip()}
       <div class="body compact-body ${layout}">
@@ -1011,15 +1104,19 @@ export class Widget extends SunPanelWidgetElement {
     let content;
     if (!this._configured) content = this._setupHint();
     else if (!this._song) content = this._emptyHint();
-    else if (size === '1x2') content = this._renderCompact('vertical');
-    else if (size === '2x1') content = this._renderCompact('horizontal');
+    else if (size === '1x2') content = this._renderCompact('1x2');
+    else if (size === '2x1') content = this._renderCompact('2x1');
     else if (size === '2x4') content = this._renderLarge(size);
     else if (size === '4x4') content = this._renderFour();
     else if (size === '1xfull') content = this._renderFull();
     else if (size === '1x1') content = this._renderLegacyMini();
     else content = this._renderStandard();
 
-    return html`<div class="widget ${dark}">${content}${this._timerPopover()}</div>`;
+    return html`<div class="widget ${dark}">
+      ${content}
+      ${this.favToast ? html`<div class="fav-toast" role="status">${this.favToast}</div>` : nothing}
+      ${this._timerPopover()}
+    </div>`;
   }
 
   onDisconnected() {
@@ -1032,6 +1129,10 @@ export class Widget extends SunPanelWidgetElement {
       this._tickerRaf = 0;
     }
     this._unbindTimerDismiss();
+    if (this._favToastTimer) {
+      clearTimeout(this._favToastTimer);
+      this._favToastTimer = 0;
+    }
   }
 
   static styles = css`
@@ -1085,7 +1186,7 @@ export class Widget extends SunPanelWidgetElement {
     .standard-body {
       flex-direction: column;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
     }
     .row-body {
       flex-direction: row;
@@ -1119,14 +1220,16 @@ export class Widget extends SunPanelWidgetElement {
       display: flex;
       flex-direction: column;
       justify-content: center;
-      padding: 0 2px 0 0;
+      align-items: center;
+      text-align: center;
+      padding: 0 2px;
     }
     .four-body > .lyrics {
       flex: 1;
       min-height: 0;
       width: 100%;
     }
-    /* 1×full：左侧独立正方形封面，右侧歌曲信息行 + 歌词区 */
+    /* 1×full：左侧独立正方形封面，右侧歌曲信息行 + 歌词区上下居中 */
     .full-body {
       flex-direction: row;
       align-items: stretch;
@@ -1143,9 +1246,9 @@ export class Widget extends SunPanelWidgetElement {
       height: 100%;
       display: flex;
       flex-direction: column;
-      justify-content: space-between;
-      gap: 4px;
-      padding: 2px 0;
+      justify-content: center;
+      gap: 2px;
+      padding: 0;
     }
     /* 歌曲信息占据右侧上半区、歌词带占据下半区并延伸到卡片右端 */
     .full-side .lyrics {
@@ -1163,15 +1266,17 @@ export class Widget extends SunPanelWidgetElement {
     }
     .compact-body {
       align-items: center;
-      gap: 6px;
+      gap: 4px;
     }
     .compact-body.vertical {
       flex-direction: column;
-      justify-content: center;
+      justify-content: flex-start;
+      padding-top: 18px;
       text-align: center;
     }
     .compact-body.horizontal {
       flex-direction: row;
+      padding: 0 2px;
     }
     .meta {
       min-width: 0;
@@ -1182,7 +1287,30 @@ export class Widget extends SunPanelWidgetElement {
     }
     .standard-body .meta {
       flex-shrink: 0;
-      padding: 0 2px 2px;
+      flex-direction: row;
+      align-items: baseline;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 0 2px;
+      overflow: hidden;
+    }
+    /* 2×2：无歌词，歌名与歌手合并为一行显示 */
+    .standard-body .meta .title {
+      flex: 0 1 auto;
+      min-width: 0;
+      font-size: clamp(14px, 6cqh, 18px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .standard-body .meta .artist {
+      flex: 0 1 auto;
+      min-width: 0;
+      font-size: clamp(11px, 4.5cqh, 14px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .row-body .side {
       flex: 1;
@@ -1195,10 +1323,11 @@ export class Widget extends SunPanelWidgetElement {
       gap: clamp(6px, 2.6cqh, 12px);
       padding: 14px 20px 12px 0;
     }
+    /* 2×4：歌名信息靠上，歌词区靠下并与信息留出空隙（见 .size-2x4 .lyrics 的 margin-top:auto） */
     .size-2x4 .side {
-      gap: 6px;
-      gap: clamp(5px, 3cqh, 9px);
-      padding: 10px 18px 8px 0;
+      justify-content: flex-start;
+      gap: clamp(12px, 5cqh, 26px);
+      padding: 10px 18px 10px 0;
     }
     .size-4x4 .side {
       gap: 10px;
@@ -1214,6 +1343,8 @@ export class Widget extends SunPanelWidgetElement {
     .four-side .meta {
       gap: 4px;
       padding: 0 2px;
+      width: 100%;
+      align-items: center;
     }
     .compact-body .meta {
       flex: 1;
@@ -1243,13 +1374,13 @@ export class Widget extends SunPanelWidgetElement {
       text-overflow: clip;
       text-wrap: balance;
     }
-    /* 4×4：歌名大写，常规长度一行显示完，确实很长再换行（最多两行） */
+    /* 4×4：歌名在右侧空白区域居中显示，常规长度一行显示完，确实很长再换行（最多两行） */
     .size-4x4 .title.big {
-      font-size: 26px;
-      font-size: clamp(22px, 6.2cqh, 30px);
+      font-size: clamp(20px, 5cqh, 28px);
       line-height: 1.24;
       letter-spacing: -0.01em;
       overflow-wrap: anywhere;
+      text-align: center;
       text-wrap: pretty;
     }
     /* 2×4：整体字号加大 */
@@ -1262,7 +1393,7 @@ export class Widget extends SunPanelWidgetElement {
     .full-meta {
       flex-direction: row;
       align-items: baseline;
-      gap: 14px;
+      gap: 12px;
       min-width: 0;
       padding: 0 34px 0 2px;
       flex-shrink: 0;
@@ -1271,8 +1402,7 @@ export class Widget extends SunPanelWidgetElement {
       flex: 0 1 auto;
       max-width: 100%;
       min-width: 0;
-      font-size: 61px;
-      font-size: clamp(36px, 34cqh, 66px);
+      font-size: clamp(16px, 34cqh, 48px);
       font-weight: 700;
       line-height: 1.05;
       letter-spacing: -0.01em;
@@ -1284,15 +1414,14 @@ export class Widget extends SunPanelWidgetElement {
       flex: 0 1 auto;
       display: flex;
       align-items: baseline;
-      gap: 9px;
+      gap: 8px;
       min-width: 0;
     }
     .full-meta .artist,
     .full-meta .album {
       flex: 0 1 auto;
       min-width: 0;
-      font-size: 31px;
-      font-size: clamp(22px, 17cqh, 34px);
+      font-size: clamp(11px, 16cqh, 22px);
       line-height: 1.15;
       color: rgba(255, 255, 255, 0.82);
       white-space: nowrap;
@@ -1300,8 +1429,7 @@ export class Widget extends SunPanelWidgetElement {
       text-overflow: ellipsis;
     }
     .full-meta .album {
-      font-size: 27px;
-      font-size: clamp(19px, 15cqh, 30px);
+      font-size: clamp(10px, 14cqh, 20px);
       color: rgba(255, 255, 255, 0.6);
     }
     .full-meta .album::before {
@@ -1324,21 +1452,35 @@ export class Widget extends SunPanelWidgetElement {
     .compact-body .artist {
       font-size: 11px;
     }
-    /* 2×1：歌曲信息字号加大 */
-    .size-2x1 .compact-body.horizontal {
-      gap: 10px;
+    /* 1×2 横版：歌曲信息字号加大 */
+    .size-1x2 .compact-body.horizontal {
+      gap: 8px;
       padding: 0 2px;
     }
-    .size-2x1 .compact-body .title {
-      font-size: 14px;
-      font-size: clamp(13px, 15cqh, 17px);
+    .size-1x2 .compact-body .title {
+      font-size: clamp(13px, 17cqh, 17px);
     }
-    .size-2x1 .compact-body .artist {
-      font-size: 12px;
+    .size-1x2 .compact-body .artist {
       font-size: clamp(11px, 12cqh, 13px);
     }
-    .size-1x2 .compact-body .title {
-      font-size: 13px;
+    /* 2×1 竖版：歌名允许换行并完整显示（不再省略），歌手名称右对齐 */
+    .size-2x1 .compact-body.vertical .meta {
+      align-items: stretch;
+      gap: 4px;
+    }
+    .size-2x1 .compact-body .title {
+      font-size: clamp(14px, 7.5cqh, 18px);
+      line-height: 1.3;
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      overflow-wrap: anywhere;
+      text-align: center;
+      text-wrap: balance;
+    }
+    .size-2x1 .compact-body .artist {
+      font-size: clamp(12px, 5.5cqh, 14px);
+      text-align: right;
     }
     .row-body .artist,
     .row-body .album {
@@ -1397,10 +1539,10 @@ export class Widget extends SunPanelWidgetElement {
       min-height: 0;
       overflow: hidden;
     }
-    /* 2×2：封面按短边取正方形并缩小，完整显示不裁切 */
+    /* 2×2：封面按短边取正方形并尽量放大，完整显示不裁切 */
     .standard-body .art-stage {
-      width: calc(100cqmin * 0.84);
-      height: calc(100cqmin * 0.84);
+      width: calc(100cqmin * 0.94);
+      height: calc(100cqmin * 0.94);
       flex-shrink: 0;
     }
     .row-body .art-zone {
@@ -1410,28 +1552,111 @@ export class Widget extends SunPanelWidgetElement {
       flex-shrink: 0;
     }
     .compact-body .art-zone {
-      width: 64px;
-      height: 64px;
       flex-shrink: 0;
     }
-    .compact-body.vertical .art-zone {
-      width: 72px;
-      height: 72px;
-    }
-    /* 2×1：封面放大、靠满高度 */
+    /* 2×1 竖版：封面靠上放大并贴近右上角极音乐按钮 */
     .size-2x1 .compact-body .art-zone {
-      width: calc(100cqh - 8px);
-      height: calc(100cqh - 8px);
-    }
-    /* 1×2：封面向极音乐按钮方向上移并放大，水平居中 */
-    .size-1x2 .compact-body.vertical {
-      justify-content: flex-start;
-      padding-top: 20px;
-      gap: 6px;
-    }
-    .size-1x2 .compact-body .art-zone {
       width: 92cqw;
       height: 92cqw;
+    }
+    /* 1×2 横版：左侧正方形封面铺满卡片内容高度，完整显示不裁切 */
+    .size-1x2 .compact-body .art-zone {
+      width: 100cqh;
+      height: 100cqh;
+      align-self: stretch;
+    }
+    /* 封面点击区：点击封面切换红心歌曲；左下角不遮挡唱针 / 曲目清单按钮 */
+    .art-hit {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      outline: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .fav-badge {
+      position: absolute;
+      right: 4px;
+      bottom: 4px;
+      z-index: 3;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(10, 12, 20, 0.5);
+      color: rgba(255, 255, 255, 0.82);
+      opacity: 0.72;
+      pointer-events: none;
+      -webkit-backdrop-filter: blur(4px);
+      backdrop-filter: blur(4px);
+      transition: opacity 0.18s ease, transform 0.18s ease, color 0.18s ease, background 0.18s ease;
+    }
+    .fav-badge svg {
+      width: 12px;
+      height: 12px;
+      fill: currentColor;
+      display: block;
+    }
+    .fav-badge.starred {
+      opacity: 1;
+      color: #ff4d6d;
+      background: rgba(10, 12, 20, 0.56);
+    }
+    .fav-badge.pending {
+      animation: zm-fav-pulse 0.6s ease infinite;
+    }
+    .art-hit:hover .fav-badge,
+    .art-hit:focus-visible .fav-badge {
+      opacity: 1;
+      transform: scale(1.08);
+    }
+    .art-hit:focus-visible .fav-badge {
+      box-shadow: 0 0 0 2px rgba(147, 197, 253, 0.75);
+    }
+    .size-1x2 .fav-badge,
+    .size-2x1 .fav-badge,
+    .size-1xfull .fav-badge {
+      width: 16px;
+      height: 16px;
+      right: 2px;
+      bottom: 2px;
+    }
+    .size-1x2 .fav-badge svg,
+    .size-2x1 .fav-badge svg,
+    .size-1xfull .fav-badge svg {
+      width: 10px;
+      height: 10px;
+    }
+    @keyframes zm-fav-pulse {
+      50% {
+        transform: scale(1.18);
+      }
+    }
+    .fav-toast {
+      position: absolute;
+      left: 50%;
+      top: 8px;
+      transform: translateX(-50%);
+      z-index: 7;
+      max-width: calc(100% - 16px);
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(9, 11, 18, 0.88);
+      color: #fff;
+      font-size: 11px;
+      line-height: 1.3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
     }
     .artwork {
       position: relative;
@@ -1541,21 +1766,29 @@ export class Widget extends SunPanelWidgetElement {
       width: 34%;
       height: 34%;
       border-radius: 50%;
+      overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
-      background: linear-gradient(135deg, #f6d365, #f08a5d 60%, #d9644a);
-      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.3);
+      /* 底色取应用图标自身的渐变紫，与放大后的图标无缝衔接 */
+      background: linear-gradient(135deg, #cc74fe 0%, #a46ef7 52%, #876cf2 100%);
     }
-    .artwork.disc .disc-label {
-      color: #2a1608;
-      font-weight: 700;
-      font-size: 18px;
-      line-height: 1;
-      max-width: 72%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+    .artwork.disc .disc-center::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      pointer-events: none;
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.32), inset 0 1px 5px rgba(30, 10, 60, 0.28);
+    }
+    .artwork.disc .disc-logo {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+      /* 应用图标四周有透明留白（圆角方形约占 184/240）：放大到 136% 让渐变紫完整铺满中心圆，
+         透明圆角与白色边角都会被圆形裁切掉，避免出现“圆里套方形” */
+      transform: scale(1.36);
     }
     @keyframes zm-spin {
       to {
@@ -1849,41 +2082,43 @@ export class Widget extends SunPanelWidgetElement {
       color: rgba(255, 255, 255, 0.5);
       line-height: 1.5;
     }
+    /* 右上角打开极音乐：直接用 logo 自身形状作为按钮，不再加圆形底圈 */
     .open-main {
       position: absolute;
-      top: 8px;
-      right: 8px;
+      top: 7px;
+      right: 7px;
       z-index: 5;
-      width: 26px;
-      height: 26px;
+      width: 30px;
+      height: 30px;
       padding: 0;
       border: none;
-      border-radius: 50%;
-      overflow: hidden;
-      background: rgba(12, 14, 22, 0.55);
+      border-radius: 0;
+      background: transparent;
       cursor: pointer;
-      opacity: 0.86;
-      transition: opacity 0.15s ease, transform 0.15s ease;
-      -webkit-backdrop-filter: blur(6px);
-      backdrop-filter: blur(6px);
+      opacity: 0.9;
+      -webkit-tap-highlight-color: transparent;
+      filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.4));
+      transition: opacity 0.15s ease, transform 0.15s ease, filter 0.15s ease;
     }
     .open-main img {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
       display: block;
+      pointer-events: none;
     }
     .open-main:hover {
       opacity: 1;
-      transform: scale(1.05);
+      transform: scale(1.06);
+      filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.5));
     }
     .size-1x2 .open-main,
     .size-2x1 .open-main,
     .size-1xfull .open-main {
-      width: 22px;
-      height: 22px;
-      top: 6px;
-      right: 6px;
+      width: 26px;
+      height: 26px;
+      top: 5px;
+      right: 5px;
     }
     .controls-layer {
       position: absolute;
@@ -2070,7 +2305,7 @@ export class Widget extends SunPanelWidgetElement {
     }
     .lyrics.preview[data-window='1'] {
       position: relative;
-      height: 1.28em;
+      height: 1.2em;
       overflow: hidden;
       white-space: nowrap;
     }
@@ -2082,7 +2317,7 @@ export class Widget extends SunPanelWidgetElement {
       width: max-content;
       white-space: nowrap;
       font-size: inherit;
-      line-height: 1.28;
+      line-height: 1.18;
       font-weight: 700;
       text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
       will-change: transform;
@@ -2119,24 +2354,24 @@ export class Widget extends SunPanelWidgetElement {
     .lyrics.preview[data-window='flow'] .lyrics-inner {
       padding: 26cqh 0 28cqh;
     }
+    /* 2×4：歌词字号加大并贴底放置；超长句由 _fitLyrics 按当前显示的两行单独适配 */
     .size-2x4 .lyrics {
-      font-size: 22px;
-      font-size: clamp(18px, 11.5cqh, 24px);
+      margin-top: auto;
+      font-size: clamp(22px, 14cqh, 32px);
     }
+    /* 4×4：按歌词区宽度限定基准字号（16 个汉字可在同一行显示），并配合 _fitLyrics 兜底不换行 */
     .size-4x4 .lyrics {
-      font-size: 29px;
-      font-size: clamp(24px, 7.2cqh, 34px);
+      font-size: clamp(16px, calc(100cqw / 17), 31px);
     }
     .size-4x4 .lyric-line {
       text-align: center;
     }
     .size-1xfull .lyrics {
-      font-size: 59px;
-      font-size: clamp(34px, 33cqh, 70px);
-      line-height: 1.28;
+      font-size: clamp(14px, 28cqh, 40px);
+      line-height: 1.18;
     }
     .size-1xfull .ticker-track {
-      line-height: 1.28;
+      line-height: 1.18;
       font-weight: 700;
     }
     .lyrics.empty {
@@ -2160,6 +2395,7 @@ export class Widget extends SunPanelWidgetElement {
       line-height: 1.42;
       color: rgba(255, 255, 255, 0.5);
       text-align: left;
+      white-space: nowrap;
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
       transition: color 0.2s ease, transform 0.2s ease;
       transform-origin: left center;

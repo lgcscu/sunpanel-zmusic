@@ -54,6 +54,11 @@ export default {
   WIDGET_CLOSE: '关闭',
   WIDGET_LYRICS_LOADING: '歌词加载中…',
   WIDGET_NO_LYRICS: '暂无歌词',
+  WIDGET_FAVORITE_ADD: '点击封面标记为红心歌曲',
+  WIDGET_FAVORITE_REMOVE: '点击封面取消红心歌曲',
+  WIDGET_FAVORITE_DONE: '已标记为红心歌曲',
+  WIDGET_FAVORITE_UNDONE: '已取消红心歌曲',
+  WIDGET_FAVORITE_FAIL: '红心标记失败',
 
   MAIN_TAB_NEWEST: '最近添加',
   MAIN_TAB_ALBUMS: '所有专辑',

@@ -153,6 +153,7 @@ function emit() {
       console.warn('[zmusic] 播放状态订阅回调出错', error);
     }
   });
+  syncMediaSession();
 }
 
 function normalizeMode(saved) {
@@ -289,6 +290,7 @@ export async function initPlayer(platformApi) {
   }
   state.config = await loadConfig(api);
   state.ready = true;
+  ensureMediaSession();
   emit();
   const song = currentSong();
   if (song) scheduleLyrics(song);
@@ -311,6 +313,7 @@ export async function refreshConfig() {
     lyricsCapability.legacy = true;
     preloadedCovers.clear();
   }
+  ensureMediaSession();
   emit();
   const song = currentSong();
   if (song && changed) scheduleLyrics(song);
@@ -759,11 +762,218 @@ function scheduleLyrics(song) {
     });
 }
 
+/* ------------------------------------------------------------------ */
+/* 系统媒体控制（Media Session API）                                     */
+/* ------------------------------------------------------------------ */
+
+const mediaSessionState = {
+  handlersBound: false,
+  metadataKey: '',
+  playbackState: '',
+  lastPositionSync: 0,
+};
+
+function mediaSessionAvailable() {
+  return typeof navigator !== 'undefined' && 'mediaSession' in navigator;
+}
+
+function updateMediaSessionPosition() {
+  if (!mediaSessionAvailable()) return;
+  const session = navigator.mediaSession;
+  if (typeof session.setPositionState !== 'function') return;
+  const duration = audio && Number.isFinite(audio.duration) && audio.duration > 0
+    ? audio.duration
+    : Number(state.duration) || 0;
+  if (!(duration > 0)) return;
+  const position = Math.min(Math.max(0, state.currentTime || 0), duration);
+  try {
+    session.setPositionState({
+      duration,
+      playbackRate: (audio && audio.playbackRate) || 1,
+      position,
+    });
+  } catch {
+    // 某些浏览器在位置越界或未加载媒体时会抛错，忽略即可
+  }
+}
+
+/**
+ * 把当前歌曲与播放状态同步到浏览器 / 操作系统媒体控制中心：
+ * Chrome 工具栏媒体按钮、系统媒体键（播放/暂停/上一首/下一首）与锁屏控件，
+ * 都依赖这里设置的 metadata、playbackState 与 action handler。
+ */
+function syncMediaSession(forcePosition = false) {
+  if (!mediaSessionAvailable()) return;
+  const session = navigator.mediaSession;
+  const song = currentSong();
+  const cover = song ? coverUrlForSong(song, 512) : '';
+  const album = song ? (song.album || state.source?.name || '') : '';
+  const metadataKey = song
+    ? [song.id, song.title || '', song.artist || '', album, cover].join('|')
+    : '';
+  if (metadataKey !== mediaSessionState.metadataKey) {
+    mediaSessionState.metadataKey = metadataKey;
+    forcePosition = true;
+    try {
+      if (!song) {
+        session.metadata = null;
+      } else {
+        const info = {
+          title: song.title || song.path || '未知歌曲',
+          artist: song.artist || '未知歌手',
+          album,
+          artwork: cover ? [{ src: cover, sizes: '512x512' }] : [],
+        };
+        const MediaMetadataCtor = globalThis.MediaMetadata;
+        session.metadata = typeof MediaMetadataCtor === 'function'
+          ? new MediaMetadataCtor(info)
+          : info;
+      }
+    } catch {
+      // 忽略元数据设置失败
+    }
+  }
+  const playbackState = !song ? 'none' : (state.playing ? 'playing' : 'paused');
+  if (playbackState !== mediaSessionState.playbackState) {
+    mediaSessionState.playbackState = playbackState;
+    forcePosition = true;
+    try {
+      session.playbackState = playbackState;
+    } catch {
+      // 忽略不支持 playbackState 的浏览器
+    }
+  }
+  const now = Date.now();
+  if (forcePosition || (state.playing && now - mediaSessionState.lastPositionSync >= 1000)) {
+    mediaSessionState.lastPositionSync = now;
+    updateMediaSessionPosition();
+  }
+}
+
+function clearMediaSession() {
+  if (!mediaSessionAvailable()) return;
+  const session = navigator.mediaSession;
+  try {
+    session.metadata = null;
+    session.playbackState = 'none';
+    if (typeof session.setPositionState === 'function') session.setPositionState();
+  } catch {
+    // 忽略清理失败
+  }
+  mediaSessionState.metadataKey = '';
+  mediaSessionState.playbackState = '';
+}
+
+function ensureMediaSession() {
+  if (!mediaSessionAvailable()) return;
+  const session = navigator.mediaSession;
+  if (!mediaSessionState.handlersBound) {
+    mediaSessionState.handlersBound = true;
+    const bind = (action, handler) => {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // 浏览器不支持该动作时跳过
+      }
+    };
+    bind('play', () => {
+      if (!currentSong()) return;
+      const element = ensureAudio();
+      if (!element.getAttribute('src')) {
+        playCurrent();
+        return;
+      }
+      if (element.paused) {
+        const result = element.play();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      }
+    });
+    bind('pause', () => {
+      if (!audio) return;
+      try {
+        audio.pause();
+      } catch {
+        // 忽略暂停失败
+      }
+    });
+    bind('stop', () => {
+      if (!audio) return;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // 忽略停止失败
+      }
+      state.playing = false;
+      state.currentTime = 0;
+      lastEmitTime = -1;
+      emit();
+    });
+    bind('previoustrack', () => goTo(-1));
+    bind('nexttrack', () => goTo(1));
+    bind('seekto', (details) => {
+      if (details && Number.isFinite(details.seekTime)) seek(details.seekTime);
+    });
+    bind('seekbackward', (details) => {
+      seek((state.currentTime || 0) - (details?.seekOffset || 10));
+    });
+    bind('seekforward', (details) => {
+      seek((state.currentTime || 0) + (details?.seekOffset || 10));
+    });
+  }
+  syncMediaSession(true);
+}
+
+/* ------------------------------------------------------------------ */
+/* 红心歌曲（Subsonic star / unstar）                                    */
+/* ------------------------------------------------------------------ */
+
+function patchSongStarred(songId, starred) {
+  const patch = (list) => {
+    if (!Array.isArray(list)) return list;
+    return list.map((item) => {
+      if (!item || item.id !== songId) return item;
+      if (starred) return { ...item, starred: new Date().toISOString() };
+      const { starred: _omit, ...rest } = item;
+      return rest;
+    });
+  };
+  state.queue = patch(state.queue);
+  if (state.source && Array.isArray(state.source.songs)) {
+    state.source = { ...state.source, songs: patch(state.source.songs) };
+  }
+}
+
+/** 切换当前歌曲红心：调用极音乐 Subsonic 的 star / unstar 接口并同步本地队列状态 */
+export async function toggleCurrentStarred() {
+  const song = currentSong();
+  if (!song) return { ok: false, error: '暂无正在播放的歌曲' };
+  if (!state.config || !state.config.apiBase) {
+    return { ok: false, error: '尚未配置极音乐连接信息' };
+  }
+  const next = !song.starred;
+  try {
+    await subsonicCall(api, state.config, next ? 'star' : 'unstar', { id: song.id });
+  } catch (error) {
+    state.error = `红心标记失败：${error?.message || error}`;
+    emit();
+    return { ok: false, error: error?.message || String(error) };
+  }
+  state.error = '';
+  patchSongStarred(song.id, next);
+  persist();
+  emit();
+  return { ok: true, starred: next };
+}
+
 /** 组件卸载时调用；所有订阅者离开后释放音频资源 */
 export function unsubscribe(listener) {
   listeners.delete(listener);
   if (listeners.size === 0) {
     stopTimerTick();
+  }
+  if (listeners.size === 0) {
+    clearMediaSession();
   }
   if (listeners.size === 0 && audio) {
     audio.pause();
