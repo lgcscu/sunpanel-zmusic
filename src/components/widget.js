@@ -782,9 +782,14 @@ export class Widget extends SunPanelWidgetElement {
     const meta = root?.querySelector('.full-meta');
     const lyrics = root?.querySelector('.full-side .lyrics');
     if (!side || !meta || !lyrics || side.clientHeight === 0) return;
-    const fontSize = parseFloat(getComputedStyle(lyrics).fontSize) || 15;
-    const needed = fontSize * 1.42 * 2;
-    const available = side.clientHeight - meta.offsetHeight - 4;
+    const cs = getComputedStyle(lyrics);
+    const fontSize = parseFloat(cs.fontSize) || 24;
+    const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.32;
+    const needed = lineHeight * 2 + 2;
+    const sideStyle = getComputedStyle(side);
+    const padY = (parseFloat(sideStyle.paddingTop) || 0) + (parseFloat(sideStyle.paddingBottom) || 0);
+    const gap = parseFloat(sideStyle.rowGap) || 0;
+    const available = side.clientHeight - padY - meta.offsetHeight - gap;
     const oneLine = available < needed;
     if (oneLine !== this._lyricsOneLine) {
       this._lyricsOneLine = oneLine;
@@ -842,10 +847,15 @@ export class Widget extends SunPanelWidgetElement {
   _meta(variant = '') {
     const song = this._song;
     if (variant === 'full') {
-      // 1×full：歌曲信息压缩为一行（歌名 + 歌手），把剩余高度留给歌词
+      // 1×full：右侧上方两行歌曲信息（大字号歌名 + 歌手 · 专辑），下方为歌词区
       return html`<div class="meta full-meta">
         <div class="title" title=${song.title || ''}>${song.title || '-'}</div>
-        <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
+        <div class="full-sub">
+          <span class="artist" title=${song.artist || ''}>${song.artist || '-'}</span>
+          ${song.album
+    ? html`<span class="album" title=${song.album}>${song.album}</span>`
+    : nothing}
+        </div>
       </div>`;
     }
     const big = variant === 'big';
@@ -1065,7 +1075,7 @@ export class Widget extends SunPanelWidgetElement {
       display: flex;
       flex-direction: column;
       justify-content: center;
-      padding: 0 12px 0 0;
+      padding: 0 2px 0 0;
     }
     .four-body > .lyrics {
       flex: 1;
@@ -1089,13 +1099,19 @@ export class Widget extends SunPanelWidgetElement {
       height: 100%;
       display: flex;
       flex-direction: column;
+      justify-content: space-between;
       gap: 4px;
-      padding: 0 30px 0 0;
+      padding: 2px 12px 2px 0;
     }
-    /* 歌曲信息贴顶，两行歌词在剩余区域垂直居中 */
+    /* 歌曲信息占据右侧上半区、歌词占据下半区，各自充分利用空间 */
     .full-side .lyrics {
-      margin-top: auto;
-      margin-bottom: auto;
+      margin: 0;
+      flex: none;
+      align-self: stretch;
+    }
+    .full-side .lyrics.empty {
+      align-self: flex-start;
+      min-height: 1.4em;
     }
     .compact-body {
       align-items: center;
@@ -1179,42 +1195,64 @@ export class Widget extends SunPanelWidgetElement {
       text-overflow: clip;
       text-wrap: balance;
     }
-    /* 4×4：歌名字号调大，常规长度一行显示完，确实很长再换行（最多两行） */
+    /* 4×4：歌名大写，常规长度一行显示完，确实很长再换行（最多两行） */
     .size-4x4 .title.big {
-      font-size: 21px;
-      font-size: clamp(19px, 5cqh, 25px);
-      line-height: 1.3;
+      font-size: 26px;
+      font-size: clamp(22px, 6.2cqh, 30px);
+      line-height: 1.24;
+      letter-spacing: -0.01em;
       overflow-wrap: anywhere;
       text-wrap: pretty;
     }
-    /* 1×full：歌曲信息一行展示（歌名 + 歌手），超长各自省略 */
+    /* 1×full：右侧歌曲信息（大字号歌名 + 歌手 · 专辑），占满上半区 */
     .full-meta {
-      flex-direction: row;
-      align-items: baseline;
-      gap: 8px;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
       min-width: 0;
       padding: 0 2px;
       flex-shrink: 0;
     }
     .full-meta .title {
-      flex: 0 1 auto;
+      max-width: 100%;
       min-width: 0;
-      font-size: 22px;
-      font-size: clamp(20px, 12.5cqh, 28px);
+      font-size: 32px;
+      font-size: clamp(24px, 18cqh, 38px);
       font-weight: 700;
+      line-height: 1.18;
+      letter-spacing: -0.01em;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .full-meta .artist {
+    .full-sub {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .full-meta .artist,
+    .full-meta .album {
       flex: 0 1 auto;
       min-width: 0;
-      font-size: 16px;
-      font-size: clamp(14px, 8.8cqh, 19px);
-      color: rgba(255, 255, 255, 0.76);
+      font-size: 19px;
+      font-size: clamp(16px, 10.8cqh, 23px);
+      line-height: 1.25;
+      color: rgba(255, 255, 255, 0.8);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .full-meta .album {
+      font-size: 17px;
+      font-size: clamp(14px, 9.6cqh, 20px);
+      color: rgba(255, 255, 255, 0.58);
+    }
+    .full-meta .album::before {
+      content: '·';
+      margin-right: 8px;
+      opacity: 0.7;
     }
     .compact-body .title {
       font-size: 12px;
@@ -1259,8 +1297,12 @@ export class Widget extends SunPanelWidgetElement {
     }
     .four-side .artist,
     .four-side .album {
-      font-size: 15px;
-      font-size: clamp(13px, 3.8cqh, 17px);
+      font-size: 18px;
+      font-size: clamp(15px, 4.6cqh, 21px);
+      line-height: 1.32;
+    }
+    .four-side .album {
+      color: rgba(255, 255, 255, 0.58);
     }
     /* 紧凑布局竖排时 .meta 为居中对齐，不设 max-width 会让 nowrap 文本按内容宽度溢出 */
     .compact-body .title,
@@ -2026,15 +2068,28 @@ export class Widget extends SunPanelWidgetElement {
       font-size: clamp(15px, 9.8cqh, 20px);
     }
     .size-4x4 .lyrics {
-      font-size: 24px;
-      font-size: clamp(21px, 6.2cqh, 29px);
+      font-size: 29px;
+      font-size: clamp(24px, 7.2cqh, 34px);
     }
     .size-4x4 .lyric-line {
       text-align: center;
     }
     .size-1xfull .lyrics {
-      font-size: 22px;
-      font-size: clamp(20px, 13.5cqh, 30px);
+      font-size: 29px;
+      font-size: clamp(23px, 16.5cqh, 36px);
+      line-height: 1.32;
+    }
+    .size-1xfull .lyric-line {
+      line-height: 1.32;
+    }
+    .size-1xfull .lyrics.preview[data-window='2'] {
+      height: calc(2 * 1.32em + 2px);
+    }
+    .size-1xfull .lyrics.preview[data-window='1'] {
+      height: 1.32em;
+    }
+    .size-1xfull .marquee-track {
+      line-height: 1.32;
     }
     .lyrics.empty {
       display: flex;
