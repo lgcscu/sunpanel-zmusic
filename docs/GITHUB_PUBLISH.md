@@ -1,8 +1,11 @@
 # 发布与上架说明（v1.3.0）
 
-本文档对照 Sun-Panel 官方开发文档（<https://doc.sun-panel.top/zh_cn/micro_app_dev/publish.html>）整理，记录 v1.3.0 的发布标识、商店上架资料与 GitHub Release 发布方式。
+本文档对照 Sun-Panel 官方开发文档（<https://doc.sun-panel.top/zh_cn/micro_app_dev/publish.html>）整理，用于：
 
-> 当前状态：`packages/lgcscu-zmusic-1.3.0.zip` 已提交 **Sun-Panel 微应用商店审核**；GitHub `main` 与 tag `v1.3.0` 已推送，Release `v1.3.0` 已附带 `lgcscu-zmusic-1.3.0.zip`。
+1. 在 **Sun-Panel 微应用商店** 上传安装包并填写上架信息；
+2. 在 **GitHub** 上传源码并发布带 zip 安装包的 Release。
+
+> 本次发布已完成应用标识与打包规范修正，**本地已重新打包**；GitHub 推送与商店提审由发布者确认后执行。
 
 ## 1. 本次发布标识
 
@@ -64,29 +67,46 @@
 
 简介、更新日志与审核说明的可复制文本见 [`docs/RELEASE_NOTES_v1.3.0.md`](RELEASE_NOTES_v1.3.0.md)。
 
-## 4. GitHub Release
+## 4. GitHub 上传与 Release
 
-### 4.1 当前发布状态
+### 4.1 已完成的修复
 
-- 仓库：<https://github.com/lgcscu/sunpanel-zmusic>
-- `main` 与 tag `v1.3.0` 指向 v1.3.0 发布提交。
-- Release：<https://github.com/lgcscu/sunpanel-zmusic/releases/tag/v1.3.0>
-- 附件：`lgcscu-zmusic-1.3.0.zip`（100,849 字节），直链 <https://github.com/lgcscu/sunpanel-zmusic/releases/download/v1.3.0/lgcscu-zmusic-1.3.0.zip>
-- 仓库中仅保留 `v1.3.0` 一个 Release 与 tag，旧标识安装包、旧 Release 与旧 tag 均已清理。
+`build/pack.js` 原先默认 `packages/` 目录已存在；GitHub Actions 在干净检出环境中执行 `npm run pack` 时会因目录不存在而打包失败，导致 Release 只有自动生成的源码压缩包、没有 `lgcscu-*.zip` 安装包附件。现已补充自动创建 `packages/` 目录，并把 Actions 产物名更新为 `lgcscu-zmusic-package`。
 
-### 4.2 自动构建说明
+### 4.2 推送源码并创建带 zip 的 Release（推荐，自动）
 
-`.github/workflows/build.yml` 在推送 `main` 或 `v*` tag 时执行 `npm ci → lint → 校验图集 → npm run pack → 创建 Release 并附加 zip`。当前 GitHub Actions 在 `actions/checkout` 步骤失败（`couldn't find remote ref <commit sha>`，runner 拉取源码时远端 git 对象格式不匹配），属于 CI 拉取环境问题，与源码及打包脚本无关。因此 v1.3.0 的 Release 通过 GitHub API 手动创建并上传附件完成。
+在 `github-upload/` 仓库执行（或由发布者确认后执行）：
 
-### 4.3 手动创建 Release 并上传 zip（Actions 不可用时）
+```bash
+git add .
+git commit -m "release: v1.3.0 规范应用标识为 lgcscu-zmusic 并修复 CI 打包"
+git tag v1.3.0
+git push origin main
+git push origin v1.3.0
+```
 
-1. 本地执行 `npm run pack`，确认 `packages/lgcscu-zmusic-<version>.zip` 已生成；
-2. 推送代码与 tag 后，打开 <https://github.com/lgcscu/sunpanel-zmusic/releases>，点击 **Draft a new release**：
-   - Choose a tag：对应版本 tag（如 `v1.3.0`）；
-   - Release title：与 tag 相同；
+推送 tag 后，`.github/workflows/build.yml` 会自动：
+
+1. `npm ci` → `npm run lint` → 校验图集尺寸与大小；
+2. `npm run pack` 生成 `packages/lgcscu-zmusic-1.3.0.zip`；
+3. 上传构建产物，并由 `softprops/action-gh-release` 创建 `v1.3.0` Release 并附带该 zip。
+
+完成后在仓库 **Releases → v1.3.0 → Assets** 确认存在 `lgcscu-zmusic-1.3.0.zip`。
+
+### 4.3 手动上传 Release 附件（若 Actions 不可用）
+
+1. 打开 <https://github.com/lgcscu/sunpanel-zmusic/releases>，删除或保留旧 Release（旧 `zmusic` / `v1.1.0` / `v1.2.0` 均未包含安装包，建议下架旧版本避免混淆）。
+2. 点击 **Draft a new release**：
+   - Choose a tag：`v1.3.0`（如不存在则新建）；
+   - Release title：`v1.3.0`；
    - 正文：粘贴 `docs/RELEASE_NOTES_v1.3.0.md` 中的 Release Notes；
-   - 附件：拖入 `packages/lgcscu-zmusic-<version>.zip`；
-3. 点击 **Publish release**，确认 Assets 中可下载该 zip 且大小与本地一致。
+   - 附件：拖入 `packages/lgcscu-zmusic-1.3.0.zip`；
+3. 点击 **Publish release**，确认页面上可直接下载 `lgcscu-zmusic-1.3.0.zip`。
+
+### 4.4 旧版本清理建议
+
+- 旧 Release `zmusic` 仅包含 `lgcscu-001-1.0.0.zip`，`v1.1.0`、`v1.2.0` 只有源码压缩包，建议在 GitHub 上手动作废或删除，避免用户下载到旧标识安装包。
+- 旧 tag `v1.2.0` 指向旧提交，不要复用；新版本统一使用 `v1.3.0`。
 
 ## 5. 安装包内容核验
 
@@ -112,13 +132,12 @@ unzip -p packages/lgcscu-zmusic-1.3.0.zip app.json
 
 ## 6. 发布前检查清单
 
-- [x] `config/app.config.js`、`app.json`、`package.json` 中版本均为 `1.3.0`，`microAppId` 均为 `lgcscu-zmusic`。
-- [x] 已执行 `npm run lint`、`node build/build.js`、`npm run pack`。
-- [x] `packages/lgcscu-zmusic-1.3.0.zip` 已生成且结构符合第 5 节。
-- [x] 微应用商店已上传该 zip 与 4 张图集并提交审核。
-- [x] GitHub 已推送 `main` 与 `v1.3.0` tag，Release 附件中存在 `lgcscu-zmusic-1.3.0.zip`。
-- [x] 旧标识 `lgcscu-001` 的旧安装包、旧 Release 与旧 tag 已清理。
-- [ ] 等待微应用商店审核结果。
+- [ ] `config/app.config.js`、`app.json`、`package.json` 中版本均为 `1.3.0`，`microAppId` 均为 `lgcscu-zmusic`。
+- [ ] 已执行 `npm run lint`、`node build/build.js`、`npm run pack`。
+- [ ] `packages/lgcscu-zmusic-1.3.0.zip` 已生成且结构符合第 5 节。
+- [ ] 微应用商店上传该 zip、填写第 3 节信息、上传 4 张图集。
+- [ ] GitHub 推送 `main` 与 `v1.3.0` tag，Release 附件中存在 `lgcscu-zmusic-1.3.0.zip`。
+- [ ] 旧标识 `lgcscu-001` 的旧安装包与旧 Release 已清理或标注废弃。
 
 ## 7. 安装包校验值（v1.3.0）
 

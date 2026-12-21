@@ -54,6 +54,11 @@ export default {
   WIDGET_CLOSE: 'Close',
   WIDGET_LYRICS_LOADING: 'Loading lyrics…',
   WIDGET_NO_LYRICS: 'No lyrics',
+  WIDGET_FAVORITE_ADD: 'Click cover to add to favorites',
+  WIDGET_FAVORITE_REMOVE: 'Click cover to remove from favorites',
+  WIDGET_FAVORITE_DONE: 'Added to favorites',
+  WIDGET_FAVORITE_UNDONE: 'Removed from favorites',
+  WIDGET_FAVORITE_FAIL: 'Favorite failed',
 
   MAIN_TAB_NEWEST: 'Recently added',
   MAIN_TAB_ALBUMS: 'Albums',
