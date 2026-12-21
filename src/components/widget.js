@@ -439,7 +439,10 @@ export class Widget extends SunPanelWidgetElement {
     }
   }
 
-  updated() {
+  updated(changedProperties) {
+    // 必须调用父类：SDK 在 updated 中对比 spCtx 并触发
+    // onWidgetInfoChanged / onDarkModeChanged / onLanguageChanged
+    super.updated(changedProperties);
     this._syncLyricScroll();
   }
 

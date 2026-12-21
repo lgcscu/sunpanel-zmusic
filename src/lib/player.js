@@ -417,11 +417,17 @@ export function playCurrent() {
 }
 
 export function togglePlay() {
-  if (!currentSong()) {
+  const song = currentSong();
+  if (!song) {
     if (state.queue.length > 0) playCurrent();
     return;
   }
   const element = ensureAudio();
+  // 页面刷新后队列从缓存恢复，但 <audio> 还没装载音源：必须先走 playCurrent 设置 src
+  if (!element.getAttribute('src')) {
+    playCurrent();
+    return;
+  }
   if (element.paused) {
     const result = element.play();
     if (result && typeof result.catch === 'function') result.catch(() => {});
@@ -434,7 +440,7 @@ export function togglePlay() {
 export function restart() {
   const song = currentSong();
   if (!song) return;
-  if (!audio) {
+  if (!audio || !audio.getAttribute('src')) {
     playCurrent();
     return;
   }
