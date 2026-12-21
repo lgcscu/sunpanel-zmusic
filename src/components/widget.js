@@ -29,7 +29,6 @@ export class Widget extends SunPanelWidgetElement {
     timerCustomMinutes: { type: String, attribute: false },
     timerClockValue: { type: String, attribute: false },
     timerError: { type: String, attribute: false },
-    _lyricsOneLine: { type: Boolean, attribute: false },
   };
 
   constructor() {
@@ -47,12 +46,9 @@ export class Widget extends SunPanelWidgetElement {
     this.timerCustomMinutes = '';
     this.timerClockValue = '';
     this.timerError = '';
-    this._lyricsOneLine = false;
     this._unsubscribe = null;
     this._lastLyricIndex = -2;
     this._lastLyricSong = '';
-    this._resizeObserver = null;
-    this._measureRaf = 0;
     this._docPointerHandler = null;
     this._docKeyHandler = null;
     this._randomPending = false;
@@ -670,8 +666,8 @@ export class Widget extends SunPanelWidgetElement {
       return html`<div class="lyrics empty">${this.t('WIDGET_NO_LYRICS')}</div>`;
     }
     const active = this._lyricIndex();
-    // 1×full 高度不足时：降级为单行歌词，当前行自右向左循环滚动
-    if (this._size === '1xfull' && this._lyricsOneLine) {
+    // 1×full：歌词固定单行显示，当前行自右向左循环滚动
+    if (this._size === '1xfull') {
       const idx = active >= 0 ? active : 0;
       const text = lyr.lines[idx]?.text || '';
       return html`<div class="lyrics preview marquee" data-song=${lyr.songId} data-window="1">
@@ -682,7 +678,7 @@ export class Widget extends SunPanelWidgetElement {
   )}
       </div>`;
     }
-    // 歌词窗口：1xfull / 2x4 预览两行；4x4 下方整块区域按实际空间滚动
+    // 歌词窗口：2x4 预览两行；4x4 下方整块区域按实际空间滚动
     const windowMode = this._size === '4x4' ? 'flow' : 2;
     return html`<div class="lyrics preview" data-song=${lyr.songId} data-window=${windowMode}>
       <div class="lyrics-inner">
@@ -749,51 +745,6 @@ export class Widget extends SunPanelWidgetElement {
     super.updated(changedProperties);
     this._syncLyricScroll();
     this._syncTimerPopover();
-    this._ensureResizeObserver();
-    this._scheduleLyricsMeasure();
-  }
-
-  _ensureResizeObserver() {
-    if (this._resizeObserver || typeof ResizeObserver === 'undefined') return;
-    this._resizeObserver = new ResizeObserver(() => {
-      this._scheduleLyricsMeasure();
-    });
-    this._resizeObserver.observe(this);
-  }
-
-  _scheduleLyricsMeasure() {
-    if (this._measureRaf) return;
-    this._measureRaf = requestAnimationFrame(() => {
-      this._measureRaf = 0;
-      this._measureFullLyrics();
-    });
-  }
-
-  /** 1×full：测量右侧歌词可用高度，不够放两行时降级为单行滚动 */
-  _measureFullLyrics() {
-    if (this._size !== '1xfull' || !this.display.showLyrics) {
-      if (this._lyricsOneLine) this._lyricsOneLine = false;
-      return;
-    }
-    const lyr = this.playback.lyrics;
-    if (!lyr || lyr.status !== 'ready' || !lyr.lines || lyr.lines.length === 0) return;
-    const root = this.renderRoot;
-    const side = root?.querySelector('.full-side');
-    const meta = root?.querySelector('.full-meta');
-    const lyrics = root?.querySelector('.full-side .lyrics');
-    if (!side || !meta || !lyrics || side.clientHeight === 0) return;
-    const cs = getComputedStyle(lyrics);
-    const fontSize = parseFloat(cs.fontSize) || 24;
-    const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.32;
-    const needed = lineHeight * 2 + 2;
-    const sideStyle = getComputedStyle(side);
-    const padY = (parseFloat(sideStyle.paddingTop) || 0) + (parseFloat(sideStyle.paddingBottom) || 0);
-    const gap = parseFloat(sideStyle.rowGap) || 0;
-    const available = side.clientHeight - padY - meta.offsetHeight - gap;
-    const oneLine = available < needed;
-    if (oneLine !== this._lyricsOneLine) {
-      this._lyricsOneLine = oneLine;
-    }
   }
 
   /* ---------------------------- 提示态 ---------------------------- */
@@ -847,7 +798,7 @@ export class Widget extends SunPanelWidgetElement {
   _meta(variant = '') {
     const song = this._song;
     if (variant === 'full') {
-      // 1×full：右侧上方两行歌曲信息（大字号歌名 + 歌手 · 专辑），下方为歌词区
+      // 1×full：右侧单行歌曲信息（大字号歌名 + 歌手 · 专辑），下方为单行滚动歌词区
       return html`<div class="meta full-meta">
         <div class="title" title=${song.title || ''}>${song.title || '-'}</div>
         <div class="full-sub">
@@ -918,7 +869,7 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _renderFull() {
-    // 1×full 通栏：左侧独立正方形封面；右侧上方歌曲信息行，下方歌词区（两行，高度不足时降级单行滚动）
+    // 1×full 通栏：左侧独立正方形封面；右侧上方单行歌曲信息，下方单行自右向左滚动歌词
     const showLyrics = this.display.showLyrics && LYRICS_SIZES.has('1xfull');
     return html`<div class="${this._cardClass('1xfull')}" @click=${this._handleCardClick}>
       <div class="glass"></div>
@@ -978,14 +929,6 @@ export class Widget extends SunPanelWidgetElement {
     if (this._unsubscribe) {
       player.unsubscribe(this._unsubscribe);
       this._unsubscribe = null;
-    }
-    if (this._resizeObserver) {
-      this._resizeObserver.disconnect();
-      this._resizeObserver = null;
-    }
-    if (this._measureRaf) {
-      cancelAnimationFrame(this._measureRaf);
-      this._measureRaf = 0;
     }
     this._unbindTimerDismiss();
   }
@@ -1204,54 +1147,55 @@ export class Widget extends SunPanelWidgetElement {
       overflow-wrap: anywhere;
       text-wrap: pretty;
     }
-    /* 1×full：右侧歌曲信息（大字号歌名 + 歌手 · 专辑），占满上半区 */
+    /* 1×full：右侧单行歌曲信息（大字号歌名 + 歌手 · 专辑），整行铺满 */
     .full-meta {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 3px;
+      flex-direction: row;
+      align-items: baseline;
+      gap: 12px;
       min-width: 0;
       padding: 0 2px;
       flex-shrink: 0;
     }
     .full-meta .title {
+      flex: 0 1 auto;
       max-width: 100%;
       min-width: 0;
-      font-size: 32px;
-      font-size: clamp(24px, 18cqh, 38px);
+      font-size: 40px;
+      font-size: clamp(28px, 22cqh, 46px);
       font-weight: 700;
-      line-height: 1.18;
+      line-height: 1.12;
       letter-spacing: -0.01em;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .full-sub {
+      flex: 0 1 auto;
       display: flex;
       align-items: baseline;
       gap: 8px;
-      max-width: 100%;
       min-width: 0;
     }
     .full-meta .artist,
     .full-meta .album {
       flex: 0 1 auto;
       min-width: 0;
-      font-size: 19px;
-      font-size: clamp(16px, 10.8cqh, 23px);
-      line-height: 1.25;
+      font-size: 22px;
+      font-size: clamp(18px, 12.5cqh, 26px);
+      line-height: 1.2;
       color: rgba(255, 255, 255, 0.8);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .full-meta .album {
-      font-size: 17px;
-      font-size: clamp(14px, 9.6cqh, 20px);
+      font-size: 20px;
+      font-size: clamp(16px, 11cqh, 23px);
       color: rgba(255, 255, 255, 0.58);
     }
     .full-meta .album::before {
       content: '·';
-      margin-right: 8px;
+      margin-right: 6px;
       opacity: 0.7;
     }
     .compact-body .title {
@@ -2003,8 +1947,8 @@ export class Widget extends SunPanelWidgetElement {
       -webkit-mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 82%, transparent);
       mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 82%, transparent);
     }
-    /* 歌词预览窗口：1xfull / 2x4 只显示当前行与下一行（两行）；4x4 下方整块区域滚动；
-       1xfull 高度不足时 data-window='1' 单行自右向左滚动 */
+    /* 歌词预览窗口：2x4 只显示当前行与下一行（两行）；4x4 下方整块区域滚动；
+       1xfull 固定 data-window='1'，单行自右向左循环滚动 */
     .lyrics.preview {
       flex: none;
       -webkit-mask-image: none;
@@ -2075,21 +2019,19 @@ export class Widget extends SunPanelWidgetElement {
       text-align: center;
     }
     .size-1xfull .lyrics {
-      font-size: 29px;
-      font-size: clamp(23px, 16.5cqh, 36px);
+      font-size: 42px;
+      font-size: clamp(30px, 24cqh, 48px);
       line-height: 1.32;
     }
     .size-1xfull .lyric-line {
       line-height: 1.32;
-    }
-    .size-1xfull .lyrics.preview[data-window='2'] {
-      height: calc(2 * 1.32em + 2px);
     }
     .size-1xfull .lyrics.preview[data-window='1'] {
       height: 1.32em;
     }
     .size-1xfull .marquee-track {
       line-height: 1.32;
+      font-weight: 700;
     }
     .lyrics.empty {
       display: flex;
