@@ -18,11 +18,11 @@ export default {
   // 配置文件格式版本
   appJsonVersion: '1.1',
 
-  // 作者标识（发布到应用商店时请改成你自己的标识）
-  author: 'lgc',
+  // 作者标识：必须与开发者中心的「开发者标识」完全一致
+  author: 'lgcscu',
 
-  // 应用唯一标识：作者-应用名
-  microAppId: 'lgc-zmusic',
+  // 应用唯一标识：必须与开发者中心创建应用时填的 MicroAppID 完全一致
+  microAppId: 'lgcscu-001',
 
   version: '1.0.0',
 

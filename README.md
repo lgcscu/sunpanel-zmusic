@@ -39,7 +39,7 @@
 
 ### 方式一：导入现成安装包
 
-1. 前往本项目 [Releases](../../releases) 下载 `lgc-zmusic-<version>.zip`。
+1. 前往本项目 [Releases](../../releases) 下载 `lgcscu-001-<version>.zip`。
 2. 在 Sun-Panel 中导入该 zip，或通过应用商店安装。
 3. 添加「极音乐 · 正在播放」小部件，或从主页面打开「设置」。
 
@@ -50,7 +50,7 @@ npm install
 npm run pack
 ```
 
-产物位于 `packages/lgc-zmusic-<version>.zip`。
+产物位于 `packages/lgcscu-001-<version>.zip`。
 
 ### 方式三：开发预览
 

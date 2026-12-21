@@ -1,6 +1,6 @@
 export default {
   APP_NAME: '极音乐',
-  APP_DESCRIPTION: '在 Sun-Panel 中浏览和播放极空间 NAS 上的极音乐曲库（基于 Subsonic 服务）',
+  APP_DESCRIPTION: '基于sun-panel V2官方架构开发的针对极空间极音乐的播放器，播放器走极音乐官方 Subsonic 媒体库服务（默认端口 8025）连接。本应用为极空间用户基于sun-panel应用开发，非极空间官方应用。',
   NETWORK_DESCRIPTION: '仅访问你在配置页填写的极空间 NAS / 极音乐 Subsonic 服务地址，不连接任何第三方服务。',
 
   WIDGET_NAME: '极音乐 · 正在播放',
