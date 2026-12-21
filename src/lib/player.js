@@ -2,12 +2,25 @@
  * 单例播放控制器
  *
  * 小部件与音乐库主页面共享同一个 <audio> 实例，避免两处同时播放。
- * 状态通过订阅机制推送给组件，队列与音量存入用户级缓存。
+ * 状态通过订阅机制推送给组件；队列与音量、播放模式存入用户级缓存。
+ *
+ * 播放模式（mode）：
+ *   sequence 顺序播放（播完停止） | loop 顺序循环 | single 单曲循环 | shuffle 随机播放
  */
 
-import { getStreamUrl, getCoverUrl, loadConfig } from './subsonic.js';
+import {
+  getStreamUrl,
+  getCoverUrl,
+  loadConfig,
+  subsonicCall,
+  clearUrlCache,
+} from './subsonic.js';
+import { parseStructuredLyrics, parseLegacyLyrics } from './lyrics.js';
+import { MODES, nextMode } from './playback-ui.js';
 
 const CACHE_KEY = 'zmusic-player-state';
+const TIME_EMIT_STEP = 0.25;
+const LYRICS_CACHE_MAX = 40;
 
 const initialState = {
   queue: [],
@@ -16,18 +29,119 @@ const initialState = {
   currentTime: 0,
   duration: 0,
   volume: 0.8,
-  repeat: 'off', // off | all | one
-  shuffle: false,
+  mode: 'sequence',
   error: '',
   config: null,
   ready: false,
+  source: null, // { type: 'album' | 'playlist' | ..., id, name, songs? }
+  lyrics: { songId: '', status: 'idle', lines: [], synced: false, error: '' },
+  timer: emptyTimer(),
 };
+
+function emptyTimer() {
+  return { active: false, type: '', endsAt: 0, minutes: 0, tracksLeft: 0, tracksTotal: 0, clock: '' };
+}
+
+function normalizeTimer(saved) {
+  if (!saved || typeof saved !== 'object' || !saved.active) return emptyTimer();
+  const type = ['minutes', 'clock', 'tracks'].includes(saved.type) ? saved.type : '';
+  if (!type) return emptyTimer();
+  if (type === 'tracks') {
+    const left = Math.max(0, Math.round(Number(saved.tracksLeft) || 0));
+    if (left <= 0) return emptyTimer();
+    return {
+      ...emptyTimer(),
+      active: true,
+      type,
+      tracksLeft: left,
+      tracksTotal: Math.max(left, Math.round(Number(saved.tracksTotal) || left)),
+    };
+  }
+  const endsAt = Number(saved.endsAt) || 0;
+  if (endsAt <= Date.now()) return emptyTimer();
+  return {
+    ...emptyTimer(),
+    active: true,
+    type,
+    endsAt,
+    minutes: Math.max(0, Number(saved.minutes) || 0),
+    clock: String(saved.clock || ''),
+  };
+}
 
 const state = { ...initialState };
 let api = null;
 let audio = null;
 let initialized = false;
+let lastEmitTime = -1;
 const listeners = new Set();
+
+/* 歌词缓存与能力探测 */
+const lyricsCache = new Map();
+const lyricsCapability = { bySongId: true, legacy: true };
+let lyricsToken = 0;
+
+/* 已预加载的封面 URL，避免重复请求 */
+const preloadedCovers = new Set();
+
+/* 定时停止：按分钟/指定时刻的倒计时器（按曲目数在 ended 时递减，不需要定时器） */
+let timerInterval = null;
+
+function timerNeedsTick() {
+  return state.timer.active && (state.timer.type === 'minutes' || state.timer.type === 'clock');
+}
+
+function stopTimerTick() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+function ensureTimerTick() {
+  if (timerNeedsTick()) {
+    if (!timerInterval) timerInterval = setInterval(timerTick, 1000);
+  } else {
+    stopTimerTick();
+  }
+}
+
+function timerTick() {
+  if (!timerNeedsTick()) {
+    stopTimerTick();
+    return;
+  }
+  if (state.timer.endsAt <= Date.now()) {
+    fireTimer();
+    return;
+  }
+  emit();
+}
+
+/** 定时到点：暂停播放并清除定时 */
+function fireTimer() {
+  stopTimerTick();
+  state.timer = emptyTimer();
+  if (audio) {
+    try {
+      audio.pause();
+    } catch {
+      // 忽略暂停失败
+    }
+  }
+  state.playing = false;
+  persist();
+  emit();
+}
+
+/** 单曲循环在启用「按曲目定时」时改为手动重播，否则原生 loop 不会触发 ended，定时永远不会结束 */
+function shouldUseNativeLoop() {
+  return state.mode === 'single' && !(state.timer.active && state.timer.type === 'tracks');
+}
+
+function syncLoopFlag() {
+  if (audio) audio.loop = shouldUseNativeLoop();
+}
 
 function emit() {
   const snapshot = { ...state };
@@ -40,15 +154,28 @@ function emit() {
   });
 }
 
+function normalizeMode(saved) {
+  if (saved && MODES.includes(saved.mode)) return saved.mode;
+  if (!saved) return 'sequence';
+  if (saved.repeat === 'one') return 'single';
+  if (saved.shuffle) return 'shuffle';
+  if (saved.repeat === 'all') return 'loop';
+  return 'sequence';
+}
+
 function persist() {
   if (!api || !api.localCache) return;
+  const sourceMeta = state.source
+    ? { type: state.source.type || '', id: state.source.id || '', name: state.source.name || '' }
+    : null;
   api.localCache.user
     .set(CACHE_KEY, {
       queue: state.queue,
       index: state.index,
       volume: state.volume,
-      repeat: state.repeat,
-      shuffle: state.shuffle,
+      mode: state.mode,
+      source: sourceMeta,
+      timer: state.timer.active ? state.timer : null,
     })
     .catch(() => {
       // 缓存失败不影响播放
@@ -62,11 +189,15 @@ function currentSong() {
 function ensureAudio() {
   if (audio) return audio;
   audio = document.createElement('audio');
-  audio.preload = 'metadata';
+  audio.preload = 'auto';
   audio.style.display = 'none';
   audio.addEventListener('timeupdate', () => {
-    state.currentTime = audio.currentTime || 0;
-    emit();
+    const t = audio.currentTime || 0;
+    state.currentTime = t;
+    if (t === 0 || Math.abs(t - lastEmitTime) >= TIME_EMIT_STEP) {
+      lastEmitTime = t;
+      emit();
+    }
   });
   audio.addEventListener('loadedmetadata', () => {
     if (Number.isFinite(audio.duration)) state.duration = audio.duration;
@@ -82,15 +213,29 @@ function ensureAudio() {
     emit();
   });
   audio.addEventListener('ended', () => {
-    if (state.repeat === 'one') {
-      audio.currentTime = 0;
-      audio.play().catch(() => {});
-      return;
-    }
-    const isLast = state.index >= state.queue.length - 1;
-    if (isLast && state.repeat === 'off') {
-      state.playing = false;
+    // 1) 按曲目数定时：每播完一首递减，归零即停止
+    if (state.timer.active && state.timer.type === 'tracks') {
+      const left = state.timer.tracksLeft - 1;
+      if (left <= 0) {
+        fireTimer();
+        return;
+      }
+      state.timer = { ...state.timer, tracksLeft: left };
+      persist();
       emit();
+    }
+    // 2) 单曲循环：原生 loop 关闭时（按曲目定时）手动重播当前曲目
+    if (state.mode === 'single') {
+      try {
+        audio.currentTime = 0;
+        state.currentTime = 0;
+        lastEmitTime = -1;
+        emit();
+        const result = audio.play();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch {
+        playCurrent();
+      }
       return;
     }
     goTo(1, true);
@@ -108,8 +253,10 @@ function ensureAudio() {
 export async function initPlayer(platformApi) {
   if (platformApi) api = platformApi;
   if (initialized) {
-    state.config = await loadConfig(api);
-    emit();
+    if (!state.config) {
+      state.config = await loadConfig(api);
+      emit();
+    }
     return;
   }
   initialized = true;
@@ -120,8 +267,20 @@ export async function initPlayer(platformApi) {
         state.queue = Array.isArray(saved.queue) ? saved.queue : [];
         state.index = Number.isInteger(saved.index) ? saved.index : -1;
         state.volume = typeof saved.volume === 'number' ? saved.volume : 0.8;
-        state.repeat = ['off', 'all', 'one'].includes(saved.repeat) ? saved.repeat : 'off';
-        state.shuffle = Boolean(saved.shuffle);
+        state.mode = normalizeMode(saved);
+        state.source =
+          saved.source && typeof saved.source === 'object'
+            ? {
+              type: saved.source.type || '',
+              id: saved.source.id || '',
+              name: saved.source.name || '',
+              songs: null,
+            }
+            : null;
+        if (state.index >= state.queue.length) state.index = state.queue.length - 1;
+      }
+      if (saved && typeof saved === 'object') {
+        state.timer = normalizeTimer(saved.timer);
       }
     }
   } catch (error) {
@@ -130,11 +289,30 @@ export async function initPlayer(platformApi) {
   state.config = await loadConfig(api);
   state.ready = true;
   emit();
+  const song = currentSong();
+  if (song) scheduleLyrics(song);
 }
 
 export async function refreshConfig() {
+  const previous = state.config;
   state.config = await loadConfig(api);
+  const changed =
+    !previous ||
+    !state.config ||
+    previous.apiBase !== state.config.apiBase ||
+    previous.streamBase !== state.config.streamBase ||
+    previous.username !== state.config.username ||
+    previous.password !== state.config.password;
+  if (changed) {
+    clearUrlCache();
+    lyricsCache.clear();
+    lyricsCapability.bySongId = true;
+    lyricsCapability.legacy = true;
+    preloadedCovers.clear();
+  }
   emit();
+  const song = currentSong();
+  if (song && changed) scheduleLyrics(song);
   return state.config;
 }
 
@@ -145,14 +323,25 @@ export function getState() {
 export function subscribe(listener) {
   listeners.add(listener);
   listener(getState());
+  ensureTimerTick();
   return () => listeners.delete(listener);
 }
 
-/** 用新的歌曲列表开始播放 */
-export function playQueue(songs, index = 0) {
+/** 用新的歌曲列表开始播放；meta 用于记录来源（专辑/歌单），供卡片展开曲目清单使用 */
+export function playQueue(songs, index = 0, meta = null) {
   if (!Array.isArray(songs) || songs.length === 0) return;
   state.queue = songs.slice();
   state.index = Math.max(0, Math.min(index, songs.length - 1));
+  if (meta && (meta.type === 'album' || meta.type === 'playlist')) {
+    state.source = {
+      type: meta.type,
+      id: meta.id || '',
+      name: meta.name || '',
+      songs: songs.slice(),
+    };
+  } else {
+    state.source = null;
+  }
   persist();
   playCurrent();
 }
@@ -165,6 +354,35 @@ export function enqueue(songs) {
   emit();
 }
 
+/** 当前应展示的曲目清单：优先当前歌曲所属专辑/歌单，来源不明时显示播放队列 */
+export function getTrackList() {
+  const source = state.source;
+  if (source && Array.isArray(source.songs) && source.songs.length > 0) {
+    return { title: source.name || '', type: source.type || '', songs: source.songs };
+  }
+  return { title: '', type: '', songs: state.queue };
+}
+
+/** 播放展开清单里的第 index 首歌 */
+export function playTrackAt(index) {
+  const list = getTrackList().songs;
+  const song = list[index];
+  if (!song) return;
+  const queueIndex = state.queue.findIndex((item) => item.id === song.id);
+  if (queueIndex >= 0) {
+    state.index = queueIndex;
+    persist();
+    playCurrent();
+    return;
+  }
+  const source = state.source;
+  playQueue(
+    list,
+    index,
+    source ? { type: source.type, id: source.id, name: source.name } : null,
+  );
+}
+
 export function playCurrent() {
   const song = currentSong();
   if (!song) return;
@@ -173,15 +391,18 @@ export function playCurrent() {
     emit();
     return;
   }
+  scheduleLyrics(song);
   try {
     const element = ensureAudio();
+    element.loop = shouldUseNativeLoop();
     element.src = getStreamUrl(state.config, song.id);
     element.volume = state.volume;
-    element.load();
     state.currentTime = 0;
+    lastEmitTime = -1;
     state.duration = Number(song.duration) || 0;
     state.error = '';
     emit();
+    preloadNeighbors();
     const result = element.play();
     if (result && typeof result.catch === 'function') {
       result.catch(() => {
@@ -209,16 +430,55 @@ export function togglePlay() {
   }
 }
 
+/** 重播当前歌曲（回到开头并播放） */
+export function restart() {
+  const song = currentSong();
+  if (!song) return;
+  if (!audio) {
+    playCurrent();
+    return;
+  }
+  try {
+    audio.currentTime = 0;
+    state.currentTime = 0;
+    lastEmitTime = -1;
+    state.error = '';
+    emit();
+    const result = audio.play();
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch {
+    playCurrent();
+  }
+}
+
 /** direction: 1 下一首，-1 上一首 */
 export function goTo(direction, fromEnded = false) {
-  if (state.queue.length === 0) return;
+  const len = state.queue.length;
+  if (len === 0) return;
+
+  if (state.mode === 'shuffle' && direction > 0) {
+    let next = state.index;
+    if (len > 1) {
+      for (let guard = 0; guard < 20 && next === state.index; guard += 1) {
+        next = Math.floor(Math.random() * len);
+      }
+    }
+    state.index = next;
+    persist();
+    playCurrent();
+    return;
+  }
+
   let next = state.index + direction;
-  if (state.shuffle && !fromEnded) {
-    next = Math.floor(Math.random() * state.queue.length);
-  } else if (next < 0) {
-    next = state.queue.length - 1;
-  } else if (next >= state.queue.length) {
-    next = state.repeat === 'off' && !fromEnded ? state.queue.length - 1 : 0;
+  if (next < 0) {
+    next = state.mode === 'loop' && fromEnded ? len - 1 : 0;
+  } else if (next >= len) {
+    next = state.mode === 'loop' ? 0 : len - 1;
+  }
+  if (next === state.index && fromEnded && state.mode === 'sequence') {
+    state.playing = false;
+    emit();
+    return;
   }
   state.index = next;
   persist();
@@ -230,6 +490,7 @@ export function seek(seconds) {
   if (!currentSong() || !Number.isFinite(element.duration)) return;
   element.currentTime = Math.max(0, Math.min(seconds, element.duration));
   state.currentTime = element.currentTime;
+  lastEmitTime = element.currentTime;
   emit();
 }
 
@@ -241,17 +502,18 @@ export function setVolume(value) {
   emit();
 }
 
-export function toggleRepeat() {
-  const order = ['off', 'all', 'one'];
-  state.repeat = order[(order.indexOf(state.repeat) + 1) % order.length];
+/** 设置播放模式：sequence | loop | single | shuffle */
+export function setMode(mode) {
+  if (!MODES.includes(mode) || state.mode === mode) return;
+  state.mode = mode;
+  syncLoopFlag();
   persist();
   emit();
 }
 
-export function toggleShuffle() {
-  state.shuffle = !state.shuffle;
-  persist();
-  emit();
+/** 切换到下一个播放模式 */
+export function cycleMode() {
+  setMode(nextMode(state.mode));
 }
 
 export function clearError() {
@@ -259,17 +521,207 @@ export function clearError() {
   emit();
 }
 
-export function currentCoverUrl(size = 300) {
-  const song = currentSong();
+/* ------------------------------------------------------------------ */
+/* 定时停止                                                            */
+/* ------------------------------------------------------------------ */
+
+/** 按分钟定时停止（支持小数，最小 0.05 分钟） */
+export function setTimerMinutes(minutes) {
+  const value = Number(minutes);
+  if (!Number.isFinite(value) || value <= 0) return;
+  const m = Math.max(0.05, Math.min(600, value));
+  state.timer = {
+    ...emptyTimer(),
+    active: true,
+    type: 'minutes',
+    endsAt: Date.now() + m * 60000,
+    minutes: m,
+  };
+  stopTimerTick();
+  syncLoopFlag();
+  ensureTimerTick();
+  persist();
+  emit();
+}
+
+/** 再播完 count 首后停止（1 表示播完当前歌曲） */
+export function setTimerTracks(count) {
+  const value = Math.round(Number(count));
+  if (!Number.isFinite(value) || value <= 0) return;
+  const n = Math.max(1, Math.min(99, value));
+  state.timer = { ...emptyTimer(), active: true, type: 'tracks', tracksLeft: n, tracksTotal: n };
+  stopTimerTick();
+  syncLoopFlag();
+  persist();
+  emit();
+}
+
+/** 在指定时刻停止（HH:MM；已过则顺延到次日） */
+export function setTimerClock(hhmm) {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
+  if (!match) return;
+  const hours = Number(match[1]);
+  const mins = Number(match[2]);
+  if (hours > 23 || mins > 59) return;
+  const now = new Date();
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, mins, 0, 0);
+  if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+  state.timer = {
+    ...emptyTimer(),
+    active: true,
+    type: 'clock',
+    endsAt: target.getTime(),
+    clock: `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`,
+  };
+  stopTimerTick();
+  syncLoopFlag();
+  ensureTimerTick();
+  persist();
+  emit();
+}
+
+/** 取消定时停止 */
+export function clearTimer() {
+  if (!state.timer.active) return;
+  state.timer = emptyTimer();
+  stopTimerTick();
+  syncLoopFlag();
+  persist();
+  emit();
+}
+
+export function coverUrlForSong(song, size = 300) {
   if (!song || !state.config) return '';
-  if (song.coverArt) return getCoverUrl(state.config, song.coverArt, size);
-  if (song.parent) return getCoverUrl(state.config, song.parent, size);
-  return '';
+  const id = song.coverArt || song.parent || song.albumId;
+  if (!id) return '';
+  return getCoverUrl(state.config, id, size);
+}
+
+export function currentCoverUrl(size = 300) {
+  return coverUrlForSong(currentSong(), size);
+}
+
+/* ------------------------------------------------------------------ */
+/* 封面预加载                                                          */
+/* ------------------------------------------------------------------ */
+
+function preloadCover(song, size = 200) {
+  if (!song || !state.config) return;
+  const id = song.coverArt || song.parent || song.albumId;
+  if (!id) return;
+  const url = getCoverUrl(state.config, id, size);
+  if (!url || preloadedCovers.has(url)) return;
+  preloadedCovers.add(url);
+  if (preloadedCovers.size > 80) preloadedCovers.clear();
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
+}
+
+function preloadNeighbors() {
+  const len = state.queue.length;
+  if (len <= 1) return;
+  let nextIndex = state.index + 1;
+  if (nextIndex >= len) nextIndex = state.mode === 'loop' ? 0 : -1;
+  if (nextIndex >= 0) preloadCover(state.queue[nextIndex], 200);
+  if (state.index - 1 >= 0) preloadCover(state.queue[state.index - 1], 200);
+}
+
+/* ------------------------------------------------------------------ */
+/* 歌词                                                                */
+/* ------------------------------------------------------------------ */
+
+function emptyLyrics() {
+  return { songId: '', status: 'idle', lines: [], synced: false, error: '' };
+}
+
+function isUnsupportedError(error) {
+  if (error && error.subsonicCode === 0) return true;
+  return /unknown method|not supported|not found|不支持|404/i.test(String(error?.message || ''));
+}
+
+async function requestLyrics(song) {
+  const config = state.config;
+  if (!api || !config || !config.apiBase) return { status: 'empty', lines: [], synced: false };
+
+  if (lyricsCapability.bySongId) {
+    try {
+      const response = await subsonicCall(api, config, 'getLyricsBySongId', { id: song.id });
+      const parsed = parseStructuredLyrics(response);
+      if (parsed) return { status: 'ready', ...parsed };
+    } catch (error) {
+      if (isUnsupportedError(error)) lyricsCapability.bySongId = false;
+    }
+  }
+
+  if (lyricsCapability.legacy) {
+    try {
+      const response = await subsonicCall(api, config, 'getLyrics', {
+        artist: song.artist || '',
+        title: song.title || '',
+      });
+      const parsed = parseLegacyLyrics(response);
+      if (parsed) return { status: 'ready', ...parsed };
+    } catch (error) {
+      if (isUnsupportedError(error)) lyricsCapability.legacy = false;
+    }
+  }
+
+  return { status: 'empty', lines: [], synced: false };
+}
+
+function scheduleLyrics(song) {
+  const token = (lyricsToken += 1);
+  if (!song) {
+    state.lyrics = emptyLyrics();
+    emit();
+    return;
+  }
+  const cached = lyricsCache.get(song.id);
+  if (cached) {
+    state.lyrics = { songId: song.id, ...cached };
+    emit();
+    return;
+  }
+  state.lyrics = { songId: song.id, status: 'loading', lines: [], synced: false, error: '' };
+  emit();
+  if (!api || !state.config || !state.config.apiBase) {
+    state.lyrics = { songId: song.id, status: 'empty', lines: [], synced: false, error: '' };
+    emit();
+    return;
+  }
+  requestLyrics(song)
+    .then((result) => {
+      if (result.status === 'ready' && result.lines.length > 0) {
+        if (lyricsCache.size >= LYRICS_CACHE_MAX) {
+          const first = lyricsCache.keys().next().value;
+          lyricsCache.delete(first);
+        }
+        lyricsCache.set(song.id, result);
+      }
+      if (lyricsToken !== token) return;
+      state.lyrics = { songId: song.id, ...result };
+      emit();
+    })
+    .catch((error) => {
+      if (lyricsToken !== token) return;
+      state.lyrics = {
+        songId: song.id,
+        status: 'empty',
+        lines: [],
+        synced: false,
+        error: error?.message || '',
+      };
+      emit();
+    });
 }
 
 /** 组件卸载时调用；所有订阅者离开后释放音频资源 */
 export function unsubscribe(listener) {
   listeners.delete(listener);
+  if (listeners.size === 0) {
+    stopTimerTick();
+  }
   if (listeners.size === 0 && audio) {
     audio.pause();
     audio.removeAttribute('src');

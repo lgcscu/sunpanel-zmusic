@@ -151,12 +151,36 @@ export function isConfigured(config) {
 /* URL 构造                                                            */
 /* ------------------------------------------------------------------ */
 
+const AUTH_TTL = 30 * 60 * 1000;
+let authCache = { key: '', salt: '', token: '', expiresAt: 0 };
+
+/** 清空认证与封面 URL 缓存（连接配置变更时调用） */
+export function clearUrlCache() {
+  authCache = { key: '', salt: '', token: '', expiresAt: 0 };
+  coverUrlCache.clear();
+}
+
+/**
+ * 生成认证参数。
+ * salt / token 在 30 分钟内复用：同一首歌的封面 URL 保持稳定，
+ * 浏览器才能命中缓存，不会因为每次渲染换随机 salt 而重复下载封面。
+ */
 function authQuery(config) {
-  const salt = randomSalt();
+  const key = `${config.username}|${md5(config.password)}`;
+  const now = Date.now();
+  if (authCache.key !== key || authCache.expiresAt <= now) {
+    const salt = randomSalt();
+    authCache = {
+      key,
+      salt,
+      token: md5(`${config.password}${salt}`),
+      expiresAt: now + AUTH_TTL,
+    };
+  }
   return {
     u: config.username,
-    t: md5(`${config.password}${salt}`),
-    s: salt,
+    t: authCache.token,
+    s: authCache.salt,
     v: API_VERSION,
     c: CLIENT_NAME,
   };
@@ -185,8 +209,17 @@ export function buildUrl(config, method, params = {}, options = {}) {
   return url.toString();
 }
 
+const coverUrlCache = new Map();
+
 export function getCoverUrl(config, id, size = 300) {
-  return buildUrl(config, 'getCoverArt', { id, size }, { binary: true });
+  if (!config || !id) return '';
+  const cacheKey = `${config.username}|${md5(config.password)}|${config.apiBase}|${config.streamBase}|${id}|${size}`;
+  const cached = coverUrlCache.get(cacheKey);
+  if (cached) return cached;
+  const url = buildUrl(config, 'getCoverArt', { id, size }, { binary: true });
+  if (coverUrlCache.size > 500) coverUrlCache.clear();
+  coverUrlCache.set(cacheKey, url);
+  return url;
 }
 
 export function getStreamUrl(config, id) {
@@ -221,7 +254,9 @@ function unwrap(payload) {
   if (!response) throw new Error(`无法识别服务响应：${JSON.stringify(body).slice(0, 120)}`);
   if (response.status !== 'ok') {
     const error = response.error || {};
-    throw new Error(mapSubsonicError(error.code, error.message));
+    const wrapped = new Error(mapSubsonicError(error.code, error.message));
+    wrapped.subsonicCode = error.code;
+    throw wrapped;
   }
   return response;
 }

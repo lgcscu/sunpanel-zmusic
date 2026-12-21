@@ -1,7 +1,7 @@
 {
   "appJsonVersion": "1.1",
   "author": "lgcscu",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "main.js",
   "icon": "icon.png",
   "debug": false,
@@ -63,7 +63,6 @@
         "widgetDescription": "$t:WIDGET_DESCRIPTION",
         "sort": 10,
         "size": [
-          "1x1",
           "1x2",
           "2x1",
           "2x2",

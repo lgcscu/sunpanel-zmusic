@@ -45,7 +45,7 @@ export default {
       widgetName: '$t:WIDGET_NAME',
       widgetDescription: '$t:WIDGET_DESCRIPTION',
       sort: 10,
-      size: ['1x1', '1x2', '2x1', '2x2', '2x4', '1xfull', '4x4'],
+      size: ['1x2', '2x1', '2x2', '2x4', '1xfull', '4x4'],
       background: '',
     },
   },

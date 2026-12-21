@@ -11,6 +11,8 @@ const EMPTY_CONFIG = {
   showCover: true,
   showControls: true,
   autoOpen: false,
+  coverStyle: 'square',
+  showLyrics: true,
 };
 
 export class WidgetConfig extends SunPanelPageElement {
@@ -42,6 +44,12 @@ export class WidgetConfig extends SunPanelPageElement {
       showCover: widgetConfig.showCover ?? saved?.showCover ?? true,
       showControls: widgetConfig.showControls ?? saved?.showControls ?? true,
       autoOpen: widgetConfig.autoOpen ?? saved?.autoOpen ?? false,
+      coverStyle: ['square', 'vinyl', 'disc'].includes(widgetConfig.coverStyle)
+        ? widgetConfig.coverStyle
+        : ['square', 'vinyl', 'disc'].includes(saved?.coverStyle)
+          ? saved.coverStyle
+          : 'square',
+      showLyrics: widgetConfig.showLyrics ?? saved?.showLyrics ?? true,
     };
     this.requestUpdate();
   }
@@ -94,6 +102,8 @@ export class WidgetConfig extends SunPanelPageElement {
             showCover: this.form.showCover,
             showControls: this.form.showControls,
             autoOpen: this.form.autoOpen,
+            coverStyle: this.form.coverStyle,
+            showLyrics: this.form.showLyrics,
           },
         });
       }
@@ -231,6 +241,28 @@ export class WidgetConfig extends SunPanelPageElement {
             margin-bottom: 9px;
             cursor: pointer;
           }
+          .style-options {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 12px;
+          }
+          .style-option {
+            flex: 1;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            background: var(--input);
+            color: var(--fg);
+            padding: 8px 6px;
+            font-size: 12px;
+            cursor: pointer;
+            text-align: center;
+          }
+          .style-option.active {
+            border-color: #2563eb;
+            color: #2563eb;
+            background: rgba(37, 99, 235, 0.08);
+            font-weight: 600;
+          }
           .check:last-child {
             margin-bottom: 0;
           }
@@ -338,6 +370,22 @@ export class WidgetConfig extends SunPanelPageElement {
 
           <section>
             <h2>${this.t('CFG_SECTION_WIDGET')}</h2>
+            <div class="label">${this.t('CFG_LABEL_COVER_STYLE')}</div>
+            <div class="style-options">
+              ${[
+    { value: 'square', label: 'CFG_COVER_SQUARE' },
+    { value: 'vinyl', label: 'CFG_COVER_VINYL' },
+    { value: 'disc', label: 'CFG_COVER_DISC' },
+  ].map(
+    (option) => html`<button
+                  type="button"
+                  class="style-option ${f.coverStyle === option.value ? 'active' : ''}"
+                  @click=${() => this._update('coverStyle', option.value)}
+                >
+                  ${this.t(option.label)}
+                </button>`,
+  )}
+            </div>
             <label class="check">
               <input
                 type="checkbox"
@@ -346,6 +394,15 @@ export class WidgetConfig extends SunPanelPageElement {
               />
               ${this.t('CFG_LABEL_SHOW_COVER')}
             </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                .checked=${f.showLyrics}
+                @change=${(event) => this._update('showLyrics', event.target.checked)}
+              />
+              ${this.t('CFG_LABEL_SHOW_LYRICS')}
+            </label>
+            <div class="hint">${this.t('CFG_HINT_SHOW_LYRICS')}</div>
             <label class="check">
               <input
                 type="checkbox"
