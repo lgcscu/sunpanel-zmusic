@@ -43,6 +43,7 @@ export default {
   WIDGET_NO_SONG: '暂无正在播放的歌曲',
   WIDGET_PLAY: '播放',
   WIDGET_PAUSE: '暂停',
+  WIDGET_RANDOM: '随便听听',
   WIDGET_NEXT: '下一首',
   WIDGET_PREV: '上一首',
   WIDGET_REPLAY: '重播',

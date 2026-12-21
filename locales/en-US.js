@@ -43,6 +43,7 @@ export default {
   WIDGET_NO_SONG: 'Nothing is playing',
   WIDGET_PLAY: 'Play',
   WIDGET_PAUSE: 'Pause',
+  WIDGET_RANDOM: 'Play random music',
   WIDGET_NEXT: 'Next',
   WIDGET_PREV: 'Previous',
   WIDGET_REPLAY: 'Replay',

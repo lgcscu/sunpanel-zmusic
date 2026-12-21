@@ -12,6 +12,7 @@ import {
   ICON_NEXT,
   ICON_REPLAY,
   ICON_TIMER,
+  ICON_RANDOM_LISTEN,
 } from '../lib/playback-ui.js';
 
 const TABS = [
@@ -64,6 +65,7 @@ export class MainPage extends SunPanelPageElement {
     this.timerClockValue = '';
     this.timerError = '';
     this._unsubscribe = null;
+    this._randomPending = false;
   }
 
   onInitialized() {
@@ -428,6 +430,16 @@ export class MainPage extends SunPanelPageElement {
     return `${this.t('TIMER_REMAIN')} ${this._timerText()}`;
   }
 
+  async _playRandom() {
+    if (this._randomPending) return;
+    this._randomPending = true;
+    try {
+      await player.playRandomFromLibrary();
+    } finally {
+      this._randomPending = false;
+    }
+  }
+
   _toggleTimerMenu() {
     this.timerMenuOpen = !this.timerMenuOpen;
     this.modeMenuOpen = false;
@@ -567,6 +579,9 @@ export class MainPage extends SunPanelPageElement {
         </div>
         <div class="player-center">
           <div class="player-controls">
+            <button class="round lucky" title=${this.t('WIDGET_RANDOM')} @click=${() => this._playRandom()}>
+              ${ICON_RANDOM_LISTEN}
+            </button>
             <div class="mode-wrap">
               <button
                 class="round"
@@ -1047,6 +1062,14 @@ export class MainPage extends SunPanelPageElement {
           }
           .round:hover {
             background: rgba(127, 127, 127, 0.14);
+          }
+          .round .clef-glyph {
+            font-family: 'Segoe UI Symbol', 'Noto Music', 'Apple Symbols', 'Arial Unicode MS', serif;
+            font-size: 19px;
+            font-weight: 400;
+            line-height: 1;
+            font-variant-emoji: text;
+            transform: translateY(-1px);
           }
           .round.primary {
             background: #2563eb;

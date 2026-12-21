@@ -61,6 +61,9 @@ export const ICON_TIMER = html`<svg viewBox="0 0 24 24" aria-hidden="true">
   />
 </svg>`;
 
+/** 随便听听：高音谱号（𝄞）符号图标 */
+export const ICON_RANDOM_LISTEN = html`<span class="clef-glyph" aria-hidden="true">𝄞</span>`;
+
 export function modeIcon(mode) {
   if (mode === 'loop' || mode === 'single') return ICON_REPEAT;
   if (mode === 'shuffle') return ICON_SHUFFLE;
