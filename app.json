@@ -1,6 +1,6 @@
 {
   "appJsonVersion": "1.1",
-  "author": "lgc",
+  "author": "lgcscu",
   "version": "1.0.0",
   "entry": "main.js",
   "icon": "icon.png",
@@ -28,7 +28,7 @@
       "isPublic": false
     }
   },
-  "microAppId": "lgc-zmusic",
+  "microAppId": "lgcscu-001",
   "apiVersion": "1.0.19",
   "components": {
     "pages": {

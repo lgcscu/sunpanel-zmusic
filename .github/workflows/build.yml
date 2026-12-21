@@ -68,7 +68,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lgc-zmusic-package
+          name: lgcscu-001-package
           path: packages/*.zip
           if-no-files-found: error
 
