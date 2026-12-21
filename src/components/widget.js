@@ -1065,7 +1065,7 @@ export class Widget extends SunPanelWidgetElement {
       display: flex;
       flex-direction: column;
       justify-content: center;
-      padding: 0 30px 0 0;
+      padding: 0 12px 0 0;
     }
     .four-body > .lyrics {
       flex: 1;
@@ -1179,11 +1179,11 @@ export class Widget extends SunPanelWidgetElement {
       text-overflow: clip;
       text-wrap: balance;
     }
-    /* 4×4：歌名字号调小，常规长度一行显示完，确实很长再换行（最多两行） */
+    /* 4×4：歌名字号调大，常规长度一行显示完，确实很长再换行（最多两行） */
     .size-4x4 .title.big {
-      font-size: 17px;
-      font-size: clamp(15px, 4.3cqh, 20px);
-      line-height: 1.32;
+      font-size: 21px;
+      font-size: clamp(19px, 5cqh, 25px);
+      line-height: 1.3;
       overflow-wrap: anywhere;
       text-wrap: pretty;
     }
@@ -1199,8 +1199,8 @@ export class Widget extends SunPanelWidgetElement {
     .full-meta .title {
       flex: 0 1 auto;
       min-width: 0;
-      font-size: 17px;
-      font-size: clamp(15px, 9.4cqh, 20px);
+      font-size: 22px;
+      font-size: clamp(20px, 12.5cqh, 28px);
       font-weight: 700;
       white-space: nowrap;
       overflow: hidden;
@@ -1209,8 +1209,8 @@ export class Widget extends SunPanelWidgetElement {
     .full-meta .artist {
       flex: 0 1 auto;
       min-width: 0;
-      font-size: 12px;
-      font-size: clamp(11px, 6.8cqh, 14px);
+      font-size: 16px;
+      font-size: clamp(14px, 8.8cqh, 19px);
       color: rgba(255, 255, 255, 0.76);
       white-space: nowrap;
       overflow: hidden;
@@ -1259,8 +1259,8 @@ export class Widget extends SunPanelWidgetElement {
     }
     .four-side .artist,
     .four-side .album {
-      font-size: 12px;
-      font-size: clamp(11.5px, 3.2cqh, 14px);
+      font-size: 15px;
+      font-size: clamp(13px, 3.8cqh, 17px);
     }
     /* 紧凑布局竖排时 .meta 为居中对齐，不设 max-width 会让 nowrap 文本按内容宽度溢出 */
     .compact-body .title,
@@ -2026,12 +2026,15 @@ export class Widget extends SunPanelWidgetElement {
       font-size: clamp(15px, 9.8cqh, 20px);
     }
     .size-4x4 .lyrics {
-      font-size: 19px;
-      font-size: clamp(16px, 4.7cqh, 22px);
+      font-size: 24px;
+      font-size: clamp(21px, 6.2cqh, 29px);
+    }
+    .size-4x4 .lyric-line {
+      text-align: center;
     }
     .size-1xfull .lyrics {
-      font-size: 15px;
-      font-size: clamp(14px, 8.6cqh, 18px);
+      font-size: 22px;
+      font-size: clamp(20px, 13.5cqh, 30px);
     }
     .lyrics.empty {
       display: flex;
