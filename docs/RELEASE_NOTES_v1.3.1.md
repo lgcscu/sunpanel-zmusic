@@ -133,4 +133,6 @@ Highlights:
 ## 六、安装包校验（v1.3.1）
 
 - 文件：`packages/lgcscu-zmusic-1.3.1.zip`
-- 大小与 SHA-256 见 `docs/GITHUB_PUBLISH.md` 第 7 节（打包后自动填写）。
+- 大小：103924 字节
+- SHA-256：`14a7e41bb4d5bf4eb4342f462c4c9fa450535ae4098a55f1d974862d90540ae3`
+- GitHub Release 附件与本地文件校验值一致。
