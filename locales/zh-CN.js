@@ -1,13 +1,13 @@
 export default {
-  APP_NAME: '极音乐',
-  APP_DESCRIPTION: '基于sun-panel V2官方架构开发的针对极空间极音乐的播放器，播放器走极音乐官方 Subsonic 媒体库服务（默认端口 8025）连接。本应用为极空间用户基于sun-panel应用开发，非极空间官方应用。',
-  NETWORK_DESCRIPTION: '仅访问你在配置页填写的极空间 NAS / 极音乐 Subsonic 服务地址，不连接任何第三方服务。',
+  APP_NAME: '极音乐·有声书',
+  APP_DESCRIPTION: '基于 Sun-Panel V2 官方架构开发的音乐 + 有声书播放器：媒体库 1 / 2 走 Subsonic / OpenSubsonic 标准服务（含极空间极音乐、Navidrome 等兼容服务端），媒体库 3 直连 Audiobookshelf 官方 API 听书。本应用为极空间用户基于 Sun-Panel 应用开发，非极空间官方应用。',
+  NETWORK_DESCRIPTION: '仅访问你在配置页填写的极空间 NAS / Subsonic 服务地址与 Audiobookshelf 服务地址，不连接任何第三方服务。',
 
-  WIDGET_NAME: '极音乐 · 正在播放',
-  WIDGET_DESCRIPTION: '显示当前歌曲、封面与播放控制，点击可打开完整音乐库',
+  WIDGET_NAME: '极音乐·有声书 · 正在播放',
+  WIDGET_DESCRIPTION: '显示当前歌曲或章节、封面与播放控制，点击可打开完整乐库 / 书库',
 
-  CFG_TITLE_EDIT: '极音乐设置',
-  CFG_TITLE_ADD: '添加极音乐小部件',
+  CFG_TITLE_EDIT: '极音乐·有声书设置',
+  CFG_TITLE_ADD: '添加极音乐·有声书小部件',
   CFG_SUBTITLE: '可配置三套媒体库并选一套使用；卡片与乐库跟随所选媒体库。媒体库 1 / 2 为 Subsonic 兼容标准媒体库（可自由选择服务端，重点匹配极音乐与 Navidrome），媒体库 3 为 Audiobookshelf 专用。密码与 API 密钥保存在当前账号私有数据节点并加密存储。',
   CFG_SECTION_CONNECTION: '连接设置',
   CFG_HINT_LIBRARIES: '媒体库 1 / 2 是 Subsonic 兼容的标准媒体库，可自由选择服务端（重点匹配极音乐与 Navidrome）；媒体库 3 是 Audiobookshelf 专用。分别填写连接信息并各自测试，勾选「使用此媒体库」后保存生效。',
