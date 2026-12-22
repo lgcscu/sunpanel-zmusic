@@ -1,4 +1,4 @@
-# 极音乐 Sun-Panel 微应用
+# 极音乐·有声书 Sun-Panel 微应用
 
 ![Sun-Panel V2](https://img.shields.io/badge/Sun--Panel-V2-orange)
 ![Subsonic](https://img.shields.io/badge/Subsonic-compatible-green)
@@ -34,11 +34,11 @@
 | --- | --- |
 | ![有声书](docs/screenshots/03-audiobook.png) | ![功能特色](docs/screenshots/04-features.png) |
 
-| 连接设置 | 接入与安全 |
-| --- | --- |
-| ![连接设置](docs/screenshots/05-config.png) | ![接入与安全](docs/screenshots/06-access.png) |
+| 连接设置 · 内外网与凭证安全 |
+| --- |
+| ![连接设置](docs/screenshots/05-config.png) |
 
-> 6 张图片均可直接用于 Sun-Panel 应用商店「应用图集」上传，均为 4:3 比例、1600×1200 PNG、单张小于 2 MB。中英文简介与商店表单见 [`docs/RELEASE_NOTES_v1.3.6.md`](docs/RELEASE_NOTES_v1.3.6.md)，图集说明见 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
+> 5 张图片均可直接用于 Sun-Panel 应用商店「应用图集」上传（商店上限 5 张），均为 4:3 比例、推荐尺寸 1600×1200 PNG、单张不超过 2 MB。中英文简介与商店表单见 [`docs/RELEASE_NOTES_v1.3.6.md`](docs/RELEASE_NOTES_v1.3.6.md)，图集说明见 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
 
 ## 卡片设置
 

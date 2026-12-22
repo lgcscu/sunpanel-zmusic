@@ -2,14 +2,14 @@
 
 本文档对照 Sun-Panel 官方开发文档（<https://doc.sun-panel.top/zh_cn/micro_app_dev/publish.html>）整理，记录发布标识、商店上架资料与 GitHub Release 发布状态。
 
-> 当前状态：`v1.3.6` 已发布：GitHub `main`、tag `v1.3.6` 与 Release 附件 `lgcscu-zmusic-1.3.6.zip` 均已完成推送/上传；微应用商店上架资料（中英文简介、更新日志、6 张图集）见 [`RELEASE_NOTES_v1.3.6.md`](RELEASE_NOTES_v1.3.6.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。
+> 当前状态：`v1.3.6` 已发布：GitHub `main`、tag `v1.3.6` 与 Release 附件 `lgcscu-zmusic-1.3.6.zip` 均已完成推送/上传；微应用商店上架资料（中英文简介、更新日志、5 张图集）见 [`RELEASE_NOTES_v1.3.6.md`](RELEASE_NOTES_v1.3.6.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。
 
 ## 1. 本次发布标识
 
 | 项目 | 值 |
 | --- | --- |
-| 应用显示名称 | 极音乐 |
-| 小部件名称 | 极音乐 · 正在播放 |
+| 应用显示名称 | 极音乐·有声书（ZMusic · Audiobooks） |
+| 小部件名称 | 极音乐·有声书 · 正在播放 |
 | 开发者标识（author） | `lgcscu` |
 | 应用标识（microAppId） | `lgcscu-zmusic` |
 | 版本号（version） | `1.3.6` |
@@ -50,7 +50,7 @@ v1.3.6 的核心是**双内容形态**：媒体库 1 / 2 走 Subsonic 标准协�
 
 | 表单项 | 建议填写 |
 | --- | --- |
-| 应用名称 | 极音乐 |
+| 应用名称 | 极音乐·有声书 |
 | 应用标识 / MicroAppID | `lgcscu-zmusic`（必须与包内 `app.json` 一致） |
 | 版本号 | `1.3.6` |
 | 所属分类 | 影音 |
@@ -59,7 +59,7 @@ v1.3.6 的核心是**双内容形态**：媒体库 1 / 2 走 Subsonic 标准协�
 | 开源仓库地址 | <https://github.com/lgcscu/sunpanel-zmusic> |
 | 反馈方式 | `lgcscu@qq.com` |
 | 应用图标 | `public/icon.png`（包内已包含 `icon.png`） |
-| 应用图集 | 6 张：`docs/screenshots/01-overview.png`、`02-music.png`、`03-audiobook.png`、`04-features.png`、`05-config.png`、`06-access.png`（均为 1600×1200、4:3、PNG、单张小于 2MB，按顺序上传）。`01-library.png`、`02-widget.png`、`03-config.png`、`04-overview.png` 为历史图集，本次勿选。 |
+| 应用图集 | 5 张（商店上限）：`docs/screenshots/01-overview.png`、`02-music.png`、`03-audiobook.png`、`04-features.png`、`05-config.png`（均为 1600×1200 推荐尺寸、4:3、PNG、单张不超过 2MB，按顺序上传；第 5 张已合并内外网与凭证安全要点）。`01-library.png`、`02-widget.png`、`03-config.png`、`04-overview.png` 为历史图集，本次勿选。 |
 
 中英文简介、更新日志、Release Notes 与图集清单：当前版本见 [`RELEASE_NOTES_v1.3.6.md`](RELEASE_NOTES_v1.3.6.md)（音乐 + 有声书双能力定位）；历史版本见 [`RELEASE_NOTES_v1.3.2.md`](RELEASE_NOTES_v1.3.2.md)、[`RELEASE_NOTES_v1.3.1.md`](RELEASE_NOTES_v1.3.1.md)。Audiobookshelf 官方 API 接入结论见 [`AUDIOBOOKSHELF.md`](AUDIOBOOKSHELF.md)。
 
@@ -111,7 +111,7 @@ unzip -p packages/lgcscu-zmusic-1.3.6.zip app.json
 - [x] 已执行 `npm run lint`、`npx vite build`、`npm run pack`；测试页六尺寸与 ABS 场景已验收。
 - [x] `packages/lgcscu-zmusic-1.3.6.zip` 已生成且结构符合第 5 节。
 - [x] GitHub 已推送 `main` 与 `v1.3.6` tag，Release 附件中存在 `lgcscu-zmusic-1.3.6.zip`（大小与 SHA-256 已核对）。
-- [ ] 微应用商店上传 `lgcscu-zmusic-1.3.6.zip` 并填写 `docs/RELEASE_NOTES_v1.3.6.md` 中的简介与更新日志（图集使用 6 张新图）。
+- [ ] 微应用商店上传 `lgcscu-zmusic-1.3.6.zip` 并填写 `docs/RELEASE_NOTES_v1.3.6.md` 中的简介与更新日志（图集使用 5 张新图）。
 - [ ] 等待微应用商店版本更新审核结果。
 
 ## 7. 安装包校验值（v1.3.6）

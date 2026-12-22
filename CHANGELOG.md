@@ -7,9 +7,10 @@
 ### Added
 
 - **凭证加密存储**：新增 `src/lib/secret-store.js`，媒体库密码与 API 密钥保存时加密（Web Crypto AES-GCM 优先，普通 http 环境回退无依赖流加密），读取时自动还原供插件使用；顶层展开字段与 `libraries.lib*` 一并处理，旧明文配置兼容且下次保存自动升级。
+- **应用名称与图标统一**：应用显示名改为「极音乐·有声书」（英文 `ZMusic · Audiobooks`），语言包、README 与商店表单同步；`icon.png` 统一为 240×240 且无白边；商店图集按 5 张上限重制，品牌名与内嵌设置页标题同步更新。
 - **媒体库类型说明**：README「应用内配置」、设置页提示与 `docs/AUDIOBOOKSHELF.md` 明确媒体库 1 / 2 是 Subsonic 兼容标准媒体库（可自由选择服务端，重点匹配极音乐与 Navidrome），媒体库 3 是 Audiobookshelf 专用。
 - **槽位类型固定**：`normalizeConfig` 按槽位固定类型（lib1 / lib2 = subsonic，lib3 = audiobookshelf），媒体库 1 / 2 不再出现 API 密钥输入框，并新增「无需 API 密钥」提示避免困扰；配置窗表单也按槽位判定。
-- **商店上架资料更新**：应用定位改为「音乐 + 有声书，不只是音乐」，README 开头与双份发布说明同步；新增 `docs/RELEASE_NOTES_v1.3.6.md`（中英文简介各 ≤250 字、商店表单、6 张图集清单），重制 `docs/screenshots/` 下 6 张 1600×1200 图集（真实界面截图 + 功能特色说明），旧 4 张保留供历史发布说明引用。
+- **商店上架资料更新**：应用定位改为「音乐 + 有声书，不只是音乐」，README 开头与双份发布说明同步；新增 `docs/RELEASE_NOTES_v1.3.6.md`（中英文简介各 ≤250 字、商店表单、5 张图集清单），重制 `docs/screenshots/` 下 5 张 1600×1200 图集（真实界面截图 + 功能特色说明），旧 4 张保留供历史发布说明引用。
 
 ### Fixed
 

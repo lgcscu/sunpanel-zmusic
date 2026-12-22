@@ -1,13 +1,13 @@
 export default {
-  APP_NAME: 'ZMusic',
-  APP_DESCRIPTION: 'Browse and play your ZSpace NAS music library in Sun-Panel via Subsonic',
-  NETWORK_DESCRIPTION: 'Only connects to the ZSpace NAS / Subsonic address you configure. No third-party services.',
+  APP_NAME: 'ZMusic · Audiobooks',
+  APP_DESCRIPTION: 'Music + audiobook player for Sun-Panel V2: Subsonic / OpenSubsonic servers (libraries 1 / 2) and the native Audiobookshelf API (library 3).',
+  NETWORK_DESCRIPTION: 'Only connects to the Subsonic / Audiobookshelf addresses you configure. No third-party services.',
 
   WIDGET_NAME: 'ZMusic · Now Playing',
-  WIDGET_DESCRIPTION: 'Show the current track, cover art and playback controls',
+  WIDGET_DESCRIPTION: 'Show the current track or chapter, cover art and playback controls',
 
-  CFG_TITLE_EDIT: 'ZMusic Settings',
-  CFG_TITLE_ADD: 'Add ZMusic Widget',
+  CFG_TITLE_EDIT: 'ZMusic · Audiobooks Settings',
+  CFG_TITLE_ADD: 'Add ZMusic · Audiobooks Widget',
   CFG_SUBTITLE: 'Configure up to three media library servers and pick one to use; widgets and the library view follow the selected server. Libraries 1 / 2 are standard Subsonic-compatible servers (choose any server; optimised for ZMusic and Navidrome), library 3 is Audiobookshelf-only. Passwords and API tokens are encrypted in your private data node.',
   CFG_SECTION_CONNECTION: 'Connection',
   CFG_HINT_LIBRARIES: 'Libraries 1 / 2 are standard Subsonic-compatible servers (any server works; optimised for ZMusic and Navidrome); library 3 is Audiobookshelf-only. Fill in and test each one, then select the one to use and save.',
