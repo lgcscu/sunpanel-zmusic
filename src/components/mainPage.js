@@ -3,6 +3,18 @@ import { html, nothing } from 'lit';
 import * as player from '../lib/player.js';
 import { subsonicCall, getCoverUrl, asArray, formatDuration } from '../lib/subsonic.js';
 import {
+  absGetLibraries,
+  absGetLibraryItems,
+  absGetItemsInProgress,
+  absGetSeries,
+  absGetAllBookmarks,
+  absGetItem,
+  absGetBookmarks,
+  absItemToAlbum,
+  absItemToSongs,
+  absBookMeta,
+} from '../lib/audiobookshelf.js';
+import {
   modeButtonInner,
   MODE_LABEL_KEY,
   MODE_ORDER,
@@ -22,6 +34,29 @@ const TABS = [
   { key: 'playlists', label: 'MAIN_TAB_PLAYLISTS' },
   { key: 'search', label: 'MAIN_TAB_SEARCH' },
 ];
+
+/** 有声书媒体库的乐库标签：继续收听 / 全部书籍 / 搜索 */
+const ABS_TABS = [
+  { key: 'newest', label: 'ABS_TAB_CONTINUE' },
+  { key: 'albums', label: 'ABS_TAB_BOOKS' },
+  { key: 'series', label: 'ABS_TAB_SERIES' },
+  { key: 'favorites', label: 'ABS_TAB_FAVORITES' },
+  { key: 'search', label: 'MAIN_TAB_SEARCH' },
+];
+
+const ABS_TEXT_MAP = {
+  TIMER_TRACK_UNIT: 'ABS_UNIT_CHAPTER',
+  TIMER_GROUP_TRACKS: 'ABS_TIMER_GROUP_CHAPTERS',
+  TIMER_TRACKS_CURRENT: 'ABS_TIMER_CURRENT_CHAPTER',
+  TIMER_TRACKS_3: 'ABS_TIMER_3_CHAPTERS',
+  TIMER_TRACKS_5: 'ABS_TIMER_5_CHAPTERS',
+  WIDGET_PREV: 'ABS_SEEK_BACK',
+  WIDGET_NEXT: 'ABS_SEEK_FORWARD',
+  MAIN_TRACK_COUNT: 'ABS_CHAPTER_COUNT_UNIT',
+  MAIN_SECTION_TRACKS: 'ABS_SECTION_CHAPTERS',
+  MAIN_SECTION_ALBUMS: 'ABS_SECTION_BOOKS',
+  MAIN_PLAY_ALL: 'ABS_PLAY_ALL',
+};
 
 export class MainPage extends SunPanelPageElement {
   static properties = {
@@ -66,6 +101,19 @@ export class MainPage extends SunPanelPageElement {
     this.timerError = '';
     this._unsubscribe = null;
     this._randomPending = false;
+    this._absBooks = [];
+  }
+
+  get _isAbs() {
+    return this.playback.libraryType === 'audiobookshelf';
+  }
+
+  _t(key) {
+    return this.t(this._isAbs && ABS_TEXT_MAP[key] ? ABS_TEXT_MAP[key] : key);
+  }
+
+  _timerUnit() {
+    return this._t('TIMER_TRACK_UNIT');
   }
 
   onInitialized() {
@@ -100,6 +148,10 @@ export class MainPage extends SunPanelPageElement {
         this.error = this.t('MAIN_NOT_CONFIGURED');
         return;
       }
+      if (this._isAbs) {
+        await this._loadAbsTab(tab);
+        return;
+      }
       if (tab === 'newest') {
         const result = await this._call('getAlbumList2', { type: 'newest', size: 40, offset: 0 });
         this.albums = asArray(result.albumList2?.album);
@@ -127,9 +179,74 @@ export class MainPage extends SunPanelPageElement {
     }
   }
 
+  /** 有声书乐库：继续收听 / 全部书籍 / 本地搜索 */
+  async _loadAbsTab(tab) {
+    const config = this._config();
+    const api = this.spCtx.api;
+    if (tab === 'newest') {
+      const items = await absGetItemsInProgress(api, config, 40);
+      this.albums = items.map((item) => absItemToAlbum(config, item));
+    } else if (tab === 'albums') {
+      const libraries = await absGetLibraries(api, config);
+      const bookLibs = libraries.filter((lib) => lib.mediaType === 'book');
+      const items = [];
+      for (const lib of bookLibs) {
+        const { results } = await absGetLibraryItems(api, config, lib.id, {
+          limit: 500,
+          sort: 'media.metadata.title',
+        });
+        items.push(...results);
+      }
+      this._absBooks = items;
+      this.albums = items.map((item) => absItemToAlbum(config, item));
+    } else if (tab === 'series') {
+      // 系列书籍：ABS 的 series，展开每个系列下的 libraryItem 并按书籍去重，副标题带系列名
+      const libraries = await absGetLibraries(api, config);
+      const bookLibs = libraries.filter((lib) => lib.mediaType === 'book');
+      const found = new Map();
+      for (const lib of bookLibs) {
+        const series = await absGetSeries(api, config, lib.id, 100);
+        series.forEach((group) => {
+          (Array.isArray(group.books) ? group.books : []).forEach((item) => {
+            if (item?.id && !found.has(item.id)) found.set(item.id, { ...item, _series: group.name || '' });
+          });
+        });
+      }
+      this._absBooks = [...found.values()];
+      this.albums = this._absBooks.map((item) => {
+        const album = absItemToAlbum(config, item);
+        return { ...album, subtitle: item._series ? `${item._series} · ${album.subtitle}` : album.subtitle };
+      });
+    } else if (tab === 'favorites') {
+      // 收藏：书签按书籍去重后拉详情（书签即有声书的「收藏」）
+      const bookmarks = await absGetAllBookmarks(api, config);
+      const ids = [...new Set(bookmarks.map((b) => b.libraryItemId).filter(Boolean))];
+      const items = await Promise.all(ids.map((id) => absGetItem(api, config, id).catch(() => null)));
+      this._absBooks = items.filter(Boolean);
+      this.albums = this._absBooks.map((item) => absItemToAlbum(config, item));
+    } else if (tab === 'search') {
+      await this._search();
+    }
+  }
+
   async _search() {
     if (!this.query.trim()) {
       this.searchResult = null;
+      return;
+    }
+    if (this._isAbs) {
+      if (this._absBooks.length === 0) await this._loadAbsTab('albums');
+      const q = this.query.trim().toLowerCase();
+      const books = this._absBooks.filter((item) => {
+        const meta = item.media?.metadata || {};
+        return [meta.title, meta.authorName, meta.narratorName, meta.seriesName]
+          .some((value) => String(value || '').toLowerCase().includes(q));
+      });
+      this.searchResult = {
+        songs: [],
+        albums: books.map((item) => absItemToAlbum(this._config(), item)),
+        artists: [],
+      };
       return;
     }
     const response = await this._call('search3', {
@@ -147,6 +264,8 @@ export class MainPage extends SunPanelPageElement {
 
   _cover(id, size = 200) {
     if (!id || !this._config()) return '';
+    // 有声书封面已是直连 URL 或枣红通用封面 data URL
+    if (this._isAbs) return id;
     return getCoverUrl(this._config(), id, size);
   }
 
@@ -155,12 +274,33 @@ export class MainPage extends SunPanelPageElement {
     this.error = '';
     this.requestUpdate();
     try {
+      if (this._isAbs) {
+        const config = this._config();
+        const [item, bookmarks] = await Promise.all([
+          absGetItem(this.spCtx.api, config, id),
+          absGetBookmarks(this.spCtx.api, config, id).catch(() => []),
+        ]);
+        const meta = absBookMeta(item);
+        const songs = absItemToSongs(config, item, bookmarks);
+        this.detail = {
+          kind: 'book',
+          id,
+          title: meta.title,
+          subtitle: [meta.author, meta.narrator && `${this.t('ABS_NARRATOR')}${meta.narrator}`]
+            .filter(Boolean)
+            .join(' · '),
+          coverArt: absItemToAlbum(config, item).coverArt,
+          songs,
+        };
+        this.view = 'detail';
+        return;
+      }
       const result = await this._call('getAlbum', { id });
       const album = result.album || {};
       this.detail = {
         kind: 'album',
         id: album.id || id,
-        title: album.name || this.t('MAIN_SECTION_ALBUMS'),
+        title: album.name || this._t('MAIN_SECTION_ALBUMS'),
         subtitle: [album.artist, album.year].filter(Boolean).join(' · '),
         coverArt: album.coverArt,
         songs: asArray(album.song),
@@ -222,7 +362,7 @@ export class MainPage extends SunPanelPageElement {
 
   _detailMeta() {
     if (this.view !== 'detail' || !this.detail) return null;
-    if (this.detail.kind !== 'album' && this.detail.kind !== 'playlist') return null;
+    if (this.detail.kind !== 'album' && this.detail.kind !== 'playlist' && this.detail.kind !== 'book') return null;
     return {
       type: this.detail.kind,
       id: this.detail.id || '',
@@ -274,7 +414,11 @@ export class MainPage extends SunPanelPageElement {
               </div>
               <div class="album-name" title=${album.name || ''}>${album.name || '-'}</div>
               <div class="album-meta" title=${album.artist || ''}>
-                ${album.artist || '-'}${album.year ? ` · ${album.year}` : ''}
+                ${this._isAbs
+    ? html`${album.subtitle || album.artist || '-'}${album.songCount
+      ? ` · ${album.songCount} ${this._t('MAIN_TRACK_COUNT')}`
+      : ''}`
+    : `${album.artist || '-'}${album.year ? ` · ${album.year}` : ''}`}
               </div>
             </button>
           `;
@@ -292,7 +436,7 @@ export class MainPage extends SunPanelPageElement {
             <button class="artist-card" @click=${() => this.openArtist(artist.id, artist.name)}>
               <div class="artist-avatar">${(artist.name || '?').slice(0, 1)}</div>
               <div class="album-name" title=${artist.name || ''}>${artist.name || '-'}</div>
-              <div class="album-meta">${artist.albumCount || 0} ${this.t('MAIN_SECTION_ALBUMS')}</div>
+              <div class="album-meta">${artist.albumCount || 0} ${this._t('MAIN_SECTION_ALBUMS')}</div>
             </button>
           `,
   )}
@@ -365,7 +509,7 @@ export class MainPage extends SunPanelPageElement {
             <div class="album-meta">${detail.subtitle || ''}</div>
           </div>
           <div class="detail-actions">
-            <button class="primary small" @click=${this._playAll}>${this.t('MAIN_PLAY_ALL')}</button>
+            <button class="primary small" @click=${this._playAll}>${this._t('MAIN_PLAY_ALL')}</button>
             <button class="small" @click=${this._enqueueAll}>${this.t('MAIN_ADD_QUEUE')}</button>
           </div>
         </div>
@@ -373,7 +517,7 @@ export class MainPage extends SunPanelPageElement {
       `;
     }
 
-    if (this.tab === 'newest' || this.tab === 'albums') return this._albumGrid(this.albums);
+    if (['newest', 'albums', 'series', 'favorites'].includes(this.tab)) return this._albumGrid(this.albums);
     if (this.tab === 'artists') return this._artistGrid(this.artists);
     if (this.tab === 'playlists') {
       if (this.playlists.length === 0) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
@@ -395,13 +539,13 @@ export class MainPage extends SunPanelPageElement {
       if (!this.searchResult) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
       return html`
         ${this.searchResult.albums.length
-    ? html`<h3>${this.t('MAIN_SECTION_ALBUMS')}</h3>${this._albumGrid(this.searchResult.albums)}`
+    ? html`<h3>${this._t('MAIN_SECTION_ALBUMS')}</h3>${this._albumGrid(this.searchResult.albums)}`
     : nothing}
         ${this.searchResult.artists.length
     ? html`<h3>${this.t('MAIN_SECTION_ARTISTS')}</h3>${this._artistGrid(this.searchResult.artists)}`
     : nothing}
         ${this.searchResult.songs.length
-    ? html`<h3>${this.t('MAIN_SECTION_TRACKS')}</h3>${this._trackList(this.searchResult.songs)}`
+    ? html`<h3>${this._t('MAIN_SECTION_TRACKS')}</h3>${this._trackList(this.searchResult.songs)}`
     : nothing}
         ${this.searchResult.albums.length + this.searchResult.artists.length + this.searchResult.songs.length === 0
     ? html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`
@@ -414,7 +558,7 @@ export class MainPage extends SunPanelPageElement {
   _timerText() {
     const timer = this.playback.timer;
     if (!timer || !timer.active) return '';
-    if (timer.type === 'tracks') return `${timer.tracksLeft} ${this.t('TIMER_TRACK_UNIT')}`;
+    if (timer.type === 'tracks') return `${timer.tracksLeft} ${this._timerUnit()}`;
     const seconds = Math.max(0, Math.ceil((timer.endsAt - Date.now()) / 1000));
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
@@ -525,25 +669,25 @@ export class MainPage extends SunPanelPageElement {
           />
           <button @click=${() => this._setTimerCustomMinutes()}>${this.t('TIMER_APPLY')}</button>
         </div>
-        <div class="timer-group-label">${this.t('TIMER_GROUP_TRACKS')}</div>
+        <div class="timer-group-label">${this._t('TIMER_GROUP_TRACKS')}</div>
         <div class="timer-options">
           <button
             class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 1 ? 'active' : ''}"
             @click=${() => this._setTimerTracks(1)}
           >
-            ${this.t('TIMER_TRACKS_CURRENT')}
+            ${this._t('TIMER_TRACKS_CURRENT')}
           </button>
           <button
             class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 3 ? 'active' : ''}"
             @click=${() => this._setTimerTracks(3)}
           >
-            ${this.t('TIMER_TRACKS_3')}
+            ${this._t('TIMER_TRACKS_3')}
           </button>
           <button
             class="timer-option ${timer.active && timer.type === 'tracks' && timer.tracksTotal === 5 ? 'active' : ''}"
             @click=${() => this._setTimerTracks(5)}
           >
-            ${this.t('TIMER_TRACKS_5')}
+            ${this._t('TIMER_TRACKS_5')}
           </button>
         </div>
         <div class="timer-group-label">${this.t('TIMER_GROUP_CLOCK')}</div>
@@ -568,21 +712,29 @@ export class MainPage extends SunPanelPageElement {
     const cover = player.currentCoverUrl(120);
     const duration = this.playback.duration || (song ? song.duration : 0) || 0;
     const mode = this.playback.mode || 'sequence';
+    const abs = this._isAbs;
     return html`
       <div class="player-bar">
         <div class="player-song">
           ${cover ? html`<img src=${cover} alt="" />` : html`<div class="no-cover small">♫</div>`}
           <div class="player-info">
-            <div class="track-title">${song?.title || this.t('WIDGET_NO_SONG')}</div>
-            <div class="track-sub">${song?.artist || ''}</div>
+            <div class="track-title">${abs && song?.abs ? song.abs.bookTitle : song?.title || this.t('WIDGET_NO_SONG')}</div>
+            <div class="track-sub">${abs && song?.abs
+    ? [song.title, song.abs.author, song.abs.narrator && `${this.t('ABS_NARRATOR')}${song.abs.narrator}`]
+      .filter(Boolean).join(' · ')
+    : song?.artist || ''}</div>
           </div>
         </div>
         <div class="player-center">
           <div class="player-controls">
-            <button class="round lucky" title=${this.t('WIDGET_RANDOM')} @click=${() => this._playRandom()}>
+            ${abs
+    ? nothing
+    : html`<button class="round lucky" title=${this.t('WIDGET_RANDOM')} @click=${() => this._playRandom()}>
               ${ICON_RANDOM_LISTEN}
-            </button>
-            <div class="mode-wrap">
+            </button>`}
+            ${abs
+    ? nothing
+    : html`<div class="mode-wrap">
               <button
                 class="round"
                 title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_SEQUENCE')}
@@ -608,8 +760,11 @@ export class MainPage extends SunPanelPageElement {
   )}
                   </div>`
     : nothing}
-            </div>
-            <button class="round" title=${this.t('WIDGET_PREV')} @click=${() => player.goTo(-1)}>
+            </div>`}
+            <button class="round" title=${this._t('WIDGET_PREV')} @click=${() => {
+  if (abs) player.skipSeconds(-15);
+  else player.goTo(-1);
+}}>
               ${ICON_PREV}
             </button>
             <button
@@ -619,7 +774,10 @@ export class MainPage extends SunPanelPageElement {
             >
               ${this.playback.playing ? ICON_PAUSE : ICON_PLAY}
             </button>
-            <button class="round" title=${this.t('WIDGET_NEXT')} @click=${() => player.goTo(1)}>
+            <button class="round" title=${this._t('WIDGET_NEXT')} @click=${() => {
+  if (abs) player.skipSeconds(15);
+  else player.goTo(1);
+}}>
               ${ICON_NEXT}
             </button>
             <button class="round" title=${this.t('WIDGET_REPLAY')} @click=${() => player.restart()}>
@@ -655,15 +813,44 @@ export class MainPage extends SunPanelPageElement {
           </div>
         </div>
         <div class="player-volume">
-          <span>🔊</span>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            .value=${this.playback.volume}
-            @input=${(event) => player.setVolume(event.target.value)}
-          />
+          <div class="vol-trigger" title="音量">
+            <span class="vol-icon">🔊</span>
+            <div class="vol-pop">
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                .value=${this.playback.volume}
+                @input=${(event) => player.setVolume(event.target.value)}
+              />
+            </div>
+          </div>
+          <div class="vol-value">
+            <input
+              class="vol-number"
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              title="音量百分比"
+              .value=${Math.round((this.playback.volume || 0) * 100)}
+              @change=${(event) => {
+    const n = Math.max(0, Math.min(100, Number(event.target.value) || 0));
+    player.setVolume(n / 100);
+    event.target.value = String(n);
+  }}
+            />
+            <span class="vol-unit">%</span>
+          </div>
+          <label class="fade-toggle" title="播放与切歌时平滑过渡音量">
+            <input
+              type="checkbox"
+              .checked=${this.playback.fadeInOut !== false}
+              @change=${(event) => player.setFadeInOut(event.target.checked)}
+            />
+            淡入淡出
+          </label>
         </div>
       </div>
     `;
@@ -1305,8 +1492,44 @@ export class MainPage extends SunPanelPageElement {
           }
           .player-volume {
             width: auto;
-            min-width: 100px;
+            min-width: 0;
+            flex: none;
           }
+          /* 音量条默认收起，鼠标移到声音图标上才展开 */
+          .vol-trigger { position: relative; display: flex; align-items: center; flex: none; cursor: pointer; }
+          .vol-icon { font-size: 12px; line-height: 1; }
+          .vol-pop {
+            position: absolute; left: 100%; top: 50%; transform: translateY(-50%);
+            width: 0; opacity: 0; overflow: hidden; pointer-events: none;
+            transition: width 0.18s ease, opacity 0.18s ease;
+            background: var(--panel); border: 1px solid var(--line);
+            border-radius: 999px; padding: 0; box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+          }
+          .vol-trigger:hover .vol-pop, .vol-pop:hover { width: 104px; opacity: 1; pointer-events: auto; padding: 4px 7px; }
+          .vol-pop input { flex: none; width: 90px; height: 4px; }
+          .vol-value { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+          .vol-number {
+            width: 38px;
+            flex: none;
+            padding: 2px 3px;
+            border: 1px solid var(--line);
+            border-radius: 4px;
+            background: var(--input);
+            color: var(--fg);
+            font-size: 10px;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+          }
+          .vol-unit { flex: none; }
+          .fade-toggle {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            flex: none;
+            white-space: nowrap;
+            cursor: pointer;
+          }
+          .fade-toggle input { width: 12px; height: 12px; accent-color: #2563eb; }
           @media (max-width: 700px) {
             .player-center {
               order: 3;
@@ -1325,7 +1548,7 @@ export class MainPage extends SunPanelPageElement {
         <div class="topbar">
           <div class="brand">${this.t('APP_NAME')}</div>
           <div class="tabs">
-            ${TABS.map(
+            ${(this._isAbs ? ABS_TABS : TABS).map(
     (tab) => html`
                 <button
                   class="tab ${this.tab === tab.key ? 'active' : ''}"

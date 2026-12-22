@@ -11,11 +11,25 @@
 import {
   getStreamUrl,
   getCoverUrl,
+  coverUrlCandidates,
   loadConfig,
   subsonicCall,
   clearUrlCache,
   asArray,
+  isAbsConfig,
+  formatDuration,
 } from './subsonic.js';
+import {
+  absCall,
+  absGetItem,
+  absGetBookmarks,
+  absCreateBookmark,
+  absDeleteBookmark,
+  absPatchProgress,
+  absSongStreamUrl,
+  absItemToSongs,
+  absBookMeta,
+} from './audiobookshelf.js';
 import { parseStructuredLyrics, parseLegacyLyrics } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
 
@@ -30,12 +44,17 @@ const initialState = {
   currentTime: 0,
   duration: 0,
   volume: 0.8,
+  fadeInOut: true,
   mode: 'sequence',
   error: '',
   config: null,
   ready: false,
   source: null, // { type: 'album' | 'playlist' | ..., id, name, songs? }
   lyrics: { songId: '', status: 'idle', lines: [], synced: false, error: '' },
+  /** 当前媒体库类型：subsonic / audiobookshelf */
+  libraryType: 'subsonic',
+  /** 当前有声书的书签（红心/收藏） */
+  bookmarks: [],
   timer: emptyTimer(),
 };
 
@@ -85,6 +104,10 @@ let lyricsToken = 0;
 /* 已预加载的封面 URL，避免重复请求 */
 const preloadedCovers = new Set();
 
+/* 专辑封面 ID 解析缓存：服务端未下发歌曲 coverArt 时，按 albumId 查询 album.coverArt */
+const albumCoverCache = new Map();
+const albumCoverPending = new Set();
+
 /* 定时停止：按分钟/指定时刻的倒计时器（按曲目数在 ended 时递减，不需要定时器） */
 let timerInterval = null;
 
@@ -125,7 +148,13 @@ function fireTimer() {
   state.timer = emptyTimer();
   if (audio) {
     try {
-      audio.pause();
+      if (state.fadeInOut) {
+        fadeVolume(0, 250).then(() => {
+          audio?.pause();
+        });
+      } else {
+        audio.pause();
+      }
     } catch {
       // 忽略暂停失败
     }
@@ -175,6 +204,7 @@ function persist() {
       queue: state.queue,
       index: state.index,
       volume: state.volume,
+      fadeInOut: state.fadeInOut,
       mode: state.mode,
       source: sourceMeta,
       timer: state.timer.active ? state.timer : null,
@@ -188,6 +218,53 @@ function currentSong() {
   return state.index >= 0 ? state.queue[state.index] : null;
 }
 
+/* ------------------------- Audiobookshelf 适配 ------------------------- */
+
+function isAbs() {
+  return isAbsConfig(state.config);
+}
+
+/** 当前播放位置换算成整本书的绝对秒数（章节起点 + 章节内偏移） */
+function currentBookTime(song = currentSong()) {
+  const abs = song?.abs;
+  if (!abs) return 0;
+  const offset = audio && audio.currentTime ? audio.currentTime : state.currentTime;
+  return (Number(abs.startOffset) || 0) + (Number(offset) || 0);
+}
+
+/** 统一取流地址：有声书走章节 contentUrl + token，其余走 Subsonic stream */
+function resolveStreamUrl(song) {
+  if (isAbs()) return absSongStreamUrl(state.config, song);
+  return getStreamUrl(state.config, song.id);
+}
+
+/** 定时上报播放进度到 ABS（每 15 秒一次），失败静默不影响播放 */
+let lastProgressReport = 0;
+function reportAbsProgress(force = false) {
+  if (!isAbs() || !api || !state.config) return;
+  const song = currentSong();
+  const abs = song?.abs;
+  if (!abs) return;
+  const now = Date.now();
+  if (!force && now - lastProgressReport < 15000) return;
+  lastProgressReport = now;
+  absPatchProgress(api, state.config, abs.itemId, currentBookTime(song), abs.duration)
+    .catch(() => {});
+}
+
+/** 载入当前书籍的书签，用于点亮红心 */
+async function loadAbsBookmarks(song = currentSong()) {
+  const abs = song?.abs;
+  if (!isAbs() || !api || !state.config || !abs) return;
+  try {
+    const list = await absGetBookmarks(api, state.config, abs.itemId);
+    state.bookmarks = list;
+    emit();
+  } catch {
+    // 书签读取失败不影响播放
+  }
+}
+
 function ensureAudio() {
   if (audio) return audio;
   audio = document.createElement('audio');
@@ -196,6 +273,7 @@ function ensureAudio() {
   audio.addEventListener('timeupdate', () => {
     const t = audio.currentTime || 0;
     state.currentTime = t;
+    if (isAbs()) reportAbsProgress();
     if (t === 0 || Math.abs(t - lastEmitTime) >= TIME_EMIT_STEP) {
       lastEmitTime = t;
       emit();
@@ -215,7 +293,9 @@ function ensureAudio() {
     emit();
   });
   audio.addEventListener('ended', () => {
-    // 1) 按曲目数定时：每播完一首递减，归零即停止
+    // 播完一节：先把该节结尾的绝对进度同步回服务端
+    if (isAbs()) reportAbsProgress(true);
+    // 1) 按节数定时：每播完一节递减，归零即停止
     if (state.timer.active && state.timer.type === 'tracks') {
       const left = state.timer.tracksLeft - 1;
       if (left <= 0) {
@@ -269,6 +349,7 @@ export async function initPlayer(platformApi) {
         state.queue = Array.isArray(saved.queue) ? saved.queue : [];
         state.index = Number.isInteger(saved.index) ? saved.index : -1;
         state.volume = typeof saved.volume === 'number' ? saved.volume : 0.8;
+        state.fadeInOut = saved.fadeInOut !== false;
         state.mode = normalizeMode(saved);
         state.source =
           saved.source && typeof saved.source === 'object'
@@ -289,34 +370,69 @@ export async function initPlayer(platformApi) {
     console.warn('[zmusic] 恢复播放状态失败', error);
   }
   state.config = await loadConfig(api);
+  state.libraryType = isAbsConfig(state.config) ? 'audiobookshelf' : 'subsonic';
   state.ready = true;
   ensureMediaSession();
   emit();
   const song = currentSong();
-  if (song) scheduleLyrics(song);
+  if (song) {
+    scheduleLyrics(song);
+    ensureSongCover(song);
+    if (isAbs()) loadAbsBookmarks(song);
+  }
 }
 
 export async function refreshConfig() {
   const previous = state.config;
   state.config = await loadConfig(api);
+  state.libraryType = isAbsConfig(state.config) ? 'audiobookshelf' : 'subsonic';
   const changed =
     !previous ||
     !state.config ||
     previous.apiBase !== state.config.apiBase ||
     previous.streamBase !== state.config.streamBase ||
     previous.username !== state.config.username ||
-    previous.password !== state.config.password;
+    previous.password !== state.config.password ||
+    previous.type !== state.config.type ||
+    previous.token !== state.config.token ||
+    previous.activeLibrary !== state.config.activeLibrary;
   if (changed) {
     clearUrlCache();
     lyricsCache.clear();
     lyricsCapability.bySongId = true;
     lyricsCapability.legacy = true;
     preloadedCovers.clear();
+    albumCoverCache.clear();
+    albumCoverPending.clear();
+    // 切换媒体库后旧队列的歌曲 ID 不再有效：停止播放并清空队列，避免串库错播
+    if (audio) {
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // 忽略重置失败
+      }
+    }
+    state.playing = false;
+    state.currentTime = 0;
+    state.duration = 0;
+    state.queue = [];
+    state.index = -1;
+    state.source = null;
+    state.lyrics = emptyLyrics();
+    state.bookmarks = [];
+    state.error = '';
+    persist();
   }
   ensureMediaSession();
   emit();
   const song = currentSong();
-  if (song && changed) scheduleLyrics(song);
+  if (song && changed) {
+    scheduleLyrics(song);
+    ensureSongCover(song);
+    if (isAbs()) loadAbsBookmarks(song);
+  }
   return state.config;
 }
 
@@ -331,12 +447,16 @@ export function subscribe(listener) {
   return () => listeners.delete(listener);
 }
 
-/** 用新的歌曲列表开始播放；meta 用于记录来源（专辑/歌单），供卡片展开曲目清单使用 */
-export function playQueue(songs, index = 0, meta = null) {
+/** 载入队列后首个音源的起始偏移（有声书续播用，秒） */
+let pendingStartAt = 0;
+
+/** 用新的歌曲列表开始播放；meta 用于记录来源（专辑/歌单/书籍），供卡片展开章节清单使用 */
+export function playQueue(songs, index = 0, meta = null, startAt = 0) {
   if (!Array.isArray(songs) || songs.length === 0) return;
   state.queue = songs.slice();
   state.index = Math.max(0, Math.min(index, songs.length - 1));
-  if (meta && (meta.type === 'album' || meta.type === 'playlist')) {
+  pendingStartAt = Math.max(0, Number(startAt) || 0);
+  if (meta && meta.type) {
     state.source = {
       type: meta.type,
       id: meta.id || '',
@@ -361,6 +481,12 @@ export function enqueue(songs) {
 /** 随便听听：从极音乐乐库随机取一批歌曲并立即播放 */
 export async function playRandomFromLibrary(size = 30) {
   const config = state.config;
+  // 有声书没有「随便听听」入口，避免误打 Subsonic 端点
+  if (isAbs()) {
+    state.error = '有声书媒体库不支持随便听听';
+    emit();
+    return false;
+  }
   if (!config || !config.apiBase) {
     state.error = '尚未配置极音乐连接信息';
     emit();
@@ -427,16 +553,34 @@ export function playCurrent() {
   const song = currentSong();
   if (!song) return;
   if (!state.config || !state.config.apiBase) {
-    state.error = '尚未配置极音乐连接信息';
+    state.error = '尚未配置媒体库连接信息';
     emit();
     return;
   }
+  const startAt = pendingStartAt;
+  pendingStartAt = 0;
   scheduleLyrics(song);
+  ensureSongCover(song);
+  if (isAbs()) loadAbsBookmarks(song);
   try {
     const element = ensureAudio();
     element.loop = shouldUseNativeLoop();
-    element.src = getStreamUrl(state.config, song.id);
-    element.volume = state.volume;
+    element.src = resolveStreamUrl(song);
+    element.volume = state.fadeInOut ? 0 : state.volume;
+    if (isAbs() && startAt > 0) {
+      const applyStart = () => {
+        try {
+          element.currentTime = startAt;
+          state.currentTime = startAt;
+          lastEmitTime = -1;
+          emit();
+        } catch {
+          // 元数据尚未就绪时忽略，后续 timeupdate 会同步
+        }
+        element.removeEventListener('loadedmetadata', applyStart);
+      };
+      element.addEventListener('loadedmetadata', applyStart);
+    }
     state.currentTime = 0;
     lastEmitTime = -1;
     state.duration = Number(song.duration) || 0;
@@ -444,9 +588,12 @@ export function playCurrent() {
     emit();
     preloadNeighbors();
     const result = element.play();
+    if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') {
       result.catch(() => {
         state.error = '浏览器阻止了自动播放，请手动点击播放按钮';
+        cancelFade();
+        element.volume = state.volume;
         emit();
       });
     }
@@ -469,8 +616,14 @@ export function togglePlay() {
     return;
   }
   if (element.paused) {
+    if (state.fadeInOut) element.volume = 0;
     const result = element.play();
+    if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') result.catch(() => {});
+  } else if (state.fadeInOut) {
+    fadeVolume(0, 250).then((ok) => {
+      if (ok !== false) element.pause();
+    });
   } else {
     element.pause();
   }
@@ -490,7 +643,9 @@ export function restart() {
     lastEmitTime = -1;
     state.error = '';
     emit();
+    if (state.fadeInOut) audio.volume = 0;
     const result = audio.play();
+    if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') result.catch(() => {});
   } catch {
     playCurrent();
@@ -509,9 +664,11 @@ export function goTo(direction, fromEnded = false) {
         next = Math.floor(Math.random() * len);
       }
     }
-    state.index = next;
-    persist();
-    playCurrent();
+    withFadeOut(() => {
+      state.index = next;
+      persist();
+      playCurrent();
+    });
     return;
   }
 
@@ -526,9 +683,11 @@ export function goTo(direction, fromEnded = false) {
     emit();
     return;
   }
-  state.index = next;
-  persist();
-  playCurrent();
+  withFadeOut(() => {
+    state.index = next;
+    persist();
+    playCurrent();
+  });
 }
 
 export function seek(seconds) {
@@ -537,13 +696,146 @@ export function seek(seconds) {
   element.currentTime = Math.max(0, Math.min(seconds, element.duration));
   state.currentTime = element.currentTime;
   lastEmitTime = element.currentTime;
+  if (isAbs()) reportAbsProgress(true);
   emit();
+}
+
+/**
+ * 有声书前进/后退：默认各 15 秒；跨章节时自动切到对应章节音频并定位到章节内偏移。
+ * 非有声书媒体库退化为普通 seek。
+ */
+export function skipSeconds(delta) {
+  const element = ensureAudio();
+  const song = currentSong();
+  if (!song) return;
+  const abs = song.abs;
+  if (!isAbs() || !abs) {
+    if (Number.isFinite(element.duration)) {
+      seek(Math.max(0, Math.min((element.currentTime || 0) + delta, element.duration)));
+    }
+    return;
+  }
+  const local = (element.currentTime || 0) + delta;
+  const chapterDuration = Number(song.duration) || 0;
+  if (local >= 0 && local <= chapterDuration) {
+    element.currentTime = local;
+    state.currentTime = local;
+    lastEmitTime = local;
+    reportAbsProgress(true);
+    emit();
+    return;
+  }
+  const absolute = (Number(abs.startOffset) || 0) + local;
+  const list = state.queue;
+  let index = list.findIndex((item) =>
+    item.abs && absolute >= item.abs.startOffset && absolute < item.abs.endOffset);
+  if (index < 0) index = absolute <= 0 ? 0 : list.length - 1;
+  const target = list[index];
+  const offset = Math.max(0, Math.min(absolute - target.abs.startOffset, target.duration || 0));
+  withFadeOut(() => {
+    state.index = index;
+    pendingStartAt = offset;
+    persist();
+    playCurrent();
+  });
+}
+
+/**
+ * 载入一本有声书：章节灌入队列，并按服务端进度自动续播到对应章节与偏移。
+ * mainPage 与卡片章节清单共用。
+ */
+export async function loadAbsBook(itemId, options = {}) {
+  if (!isAbs() || !api || !state.config) return null;
+  const config = state.config;
+  const [item, bookmarks, progress] = await Promise.all([
+    absGetItem(api, config, itemId),
+    absGetBookmarks(api, config, itemId).catch(() => []),
+    absCall(api, config, `/api/me/progress/${encodeURIComponent(itemId)}`).catch(() => null),
+  ]);
+  const meta = absBookMeta(item);
+  const songs = absItemToSongs(config, item, bookmarks);
+  if (songs.length === 0) throw new Error('这本书没有可用章节');
+  state.bookmarks = bookmarks;
+  let index = Number.isInteger(options.chapterIndex) ? options.chapterIndex : 0;
+  let startAt = 0;
+  if (!Number.isInteger(options.chapterIndex) && Number(progress?.currentTime) > 0) {
+    const time = Number(progress.currentTime);
+    const found = songs.findIndex((s) => time >= s.abs.startOffset && time < s.abs.endOffset);
+    if (found >= 0) {
+      index = found;
+      startAt = Math.max(0, time - songs[found].abs.startOffset);
+    }
+  }
+  index = Math.max(0, Math.min(index, songs.length - 1));
+  if (options.autoplay !== false) {
+    playQueue(songs, index, { type: 'book', id: itemId, name: meta.title }, startAt);
+  }
+  return { item, meta, songs, index, startAt };
+}
+
+/* 淡入淡出：只改变 audio.volume，不改状态中的目标音量；重复调用会取消上一次动画 */
+let fadeToken = 0;
+
+export function cancelFade() {
+  fadeToken += 1;
+}
+
+function fadeVolume(target, duration) {
+  const element = audio;
+  if (!element) return Promise.resolve(false);
+  const token = ++fadeToken;
+  const from = Number(element.volume) || 0;
+  const to = Math.max(0, Math.min(1, target));
+  if (duration <= 0 || Math.abs(from - to) < 0.01) {
+    element.volume = to;
+    return Promise.resolve(true);
+  }
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return new Promise((resolve) => {
+    const step = () => {
+      if (token !== fadeToken) {
+        resolve(false);
+        return;
+      }
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const p = Math.min(1, (now - start) / duration);
+      element.volume = Math.max(0, Math.min(1, from + (to - from) * p));
+      if (p >= 1) {
+        resolve(true);
+        return;
+      }
+      setTimeout(step, 16);
+    };
+    step();
+  });
+}
+
+/** 需要淡出后再执行的动作（切歌 / 重播），淡出被新操作取消时不执行 */
+function withFadeOut(change) {
+  if (state.fadeInOut && audio && !audio.paused) {
+    fadeVolume(0, 220).then((ok) => {
+      if (ok !== false) change();
+    });
+  } else {
+    change();
+  }
 }
 
 export function setVolume(value) {
   const volume = Math.max(0, Math.min(1, Number(value) || 0));
   state.volume = volume;
+  cancelFade();
   if (audio) audio.volume = volume;
+  persist();
+  emit();
+}
+
+export function setFadeInOut(enabled) {
+  state.fadeInOut = Boolean(enabled);
+  if (!state.fadeInOut) {
+    cancelFade();
+    if (audio) audio.volume = state.volume;
+  }
   persist();
   emit();
 }
@@ -636,15 +928,63 @@ export function clearTimer() {
   emit();
 }
 
+/**
+ * Navidrome 要求 getCoverArt 的 id 必须是服务端原样返回的 coverArt 值，
+ * 不能直接用 song.parent / song.albumId 构造；歌曲缺 coverArt 时通过 getAlbum
+ * 获取专辑的 coverArt 并回填，避免无效请求带来的 404 / 429 与加载延迟。
+ */
+export function ensureSongCover(song) {
+  if (!song || !state.config || !api || !state.config.apiBase) return;
+  // 有声书的 coverArt 已是完整直连地址（含 token 或通用封面），无需补全
+  if (isAbs() || song.coverArt || !song.albumId) return;
+  const albumId = song.albumId;
+  if (albumCoverCache.has(albumId) || albumCoverPending.has(albumId)) return;
+  albumCoverPending.add(albumId);
+  subsonicCall(api, state.config, 'getAlbum', { id: albumId })
+    .then((response) => {
+      const coverArt = response?.album?.coverArt || '';
+      albumCoverCache.set(albumId, coverArt);
+      if (!coverArt) return;
+      let changed = false;
+      [state.queue, state.source?.songs].forEach((list) => {
+        if (!Array.isArray(list)) return;
+        list.forEach((item) => {
+          if (item && item.albumId === albumId && !item.coverArt) {
+            item.coverArt = coverArt;
+            changed = true;
+          }
+        });
+      });
+      if (changed) emit();
+    })
+    .catch(() => {
+      albumCoverCache.set(albumId, '');
+    })
+    .finally(() => {
+      albumCoverPending.delete(albumId);
+    });
+}
+
 export function coverUrlForSong(song, size = 300) {
   if (!song || !state.config) return '';
-  const id = song.coverArt || song.parent || song.albumId;
-  if (!id) return '';
-  return getCoverUrl(state.config, id, size);
+  if (!song.coverArt) return '';
+  if (isAbs()) return song.coverArt;
+  return getCoverUrl(state.config, song.coverArt, size);
+}
+
+/** 封面地址候选（主地址失败时切备选地址），供卡片 <img> 自动重试 */
+export function coverCandidatesForSong(song, size = 300) {
+  if (!song || !state.config || !song.coverArt) return [];
+  if (isAbs()) return [song.coverArt];
+  return coverUrlCandidates(state.config, song.coverArt, size);
 }
 
 export function currentCoverUrl(size = 300) {
   return coverUrlForSong(currentSong(), size);
+}
+
+export function currentCoverCandidates(size = 300) {
+  return coverCandidatesForSong(currentSong(), size);
 }
 
 /* ------------------------------------------------------------------ */
@@ -652,10 +992,8 @@ export function currentCoverUrl(size = 300) {
 /* ------------------------------------------------------------------ */
 
 function preloadCover(song, size = 200) {
-  if (!song || !state.config) return;
-  const id = song.coverArt || song.parent || song.albumId;
-  if (!id) return;
-  const url = getCoverUrl(state.config, id, size);
+  if (!song || !state.config || !song.coverArt) return;
+  const url = isAbs() ? song.coverArt : getCoverUrl(state.config, song.coverArt, size);
   if (!url || preloadedCovers.has(url)) return;
   preloadedCovers.add(url);
   if (preloadedCovers.size > 80) preloadedCovers.clear();
@@ -720,6 +1058,12 @@ function scheduleLyrics(song) {
   const token = (lyricsToken += 1);
   if (!song) {
     state.lyrics = emptyLyrics();
+    emit();
+    return;
+  }
+  // 有声书没有歌词：卡片歌词区改由章节清单渲染，不发任何歌词请求
+  if (isAbs()) {
+    state.lyrics = { songId: song.id, status: 'empty', lines: [], synced: false, error: '' };
     emit();
     return;
   }
@@ -925,7 +1269,7 @@ function ensureMediaSession() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 红心歌曲（Subsonic star / unstar）                                    */
+/* 红心歌曲：Subsonic 走 star/unstar，Audiobookshelf 走「书签」即收藏     */
 /* ------------------------------------------------------------------ */
 
 function patchSongStarred(songId, starred) {
@@ -944,12 +1288,63 @@ function patchSongStarred(songId, starred) {
   }
 }
 
-/** 切换当前歌曲红心：调用极音乐 Subsonic 的 star / unstar 接口并同步本地队列状态 */
+/** 依据服务端书签重新计算每节的收藏状态 */
+function syncAbsStarred() {
+  const patch = (list) => (Array.isArray(list)
+    ? list.map((item) => {
+      if (!item?.abs) return item;
+      const hit = state.bookmarks.some(
+        (b) => b.libraryItemId === item.abs.itemId
+          && Number(b.time) >= item.abs.startOffset - 1
+          && Number(b.time) < item.abs.endOffset,
+      );
+      if (hit) return { ...item, starred: new Date().toISOString() };
+      const { starred: _omit, ...rest } = item;
+      return rest;
+    })
+    : list);
+  state.queue = patch(state.queue);
+  if (state.source && Array.isArray(state.source.songs)) {
+    state.source = { ...state.source, songs: patch(state.source.songs) };
+  }
+}
+
+/** 切换当前歌曲红心 / 有声书当前章节收藏 */
 export async function toggleCurrentStarred() {
   const song = currentSong();
-  if (!song) return { ok: false, error: '暂无正在播放的歌曲' };
+  if (!song) return { ok: false, error: '暂无正在播放的内容' };
   if (!state.config || !state.config.apiBase) {
-    return { ok: false, error: '尚未配置极音乐连接信息' };
+    return { ok: false, error: '尚未配置媒体库连接信息' };
+  }
+  if (isAbs()) {
+    const abs = song.abs;
+    if (!abs) return { ok: false, error: '当前媒体库不支持收藏' };
+    const inChapter = state.bookmarks.filter(
+      (b) => b.libraryItemId === abs.itemId
+        && Number(b.time) >= abs.startOffset - 1
+        && Number(b.time) < abs.endOffset,
+    );
+    const next = inChapter.length === 0;
+    try {
+      if (next) {
+        const time = currentBookTime(song);
+        const title = `${abs.bookTitle} · ${song.title} · ${formatDuration(audio?.currentTime || 0)}`;
+        const created = await absCreateBookmark(api, state.config, abs.itemId, time, title);
+        state.bookmarks = [...state.bookmarks, created || { libraryItemId: abs.itemId, time, title }];
+      } else {
+        await absDeleteBookmark(api, state.config, abs.itemId, inChapter[0].time);
+        state.bookmarks = state.bookmarks.filter((b) => b !== inChapter[0]);
+      }
+    } catch (error) {
+      state.error = `收藏失败：${error?.message || error}`;
+      emit();
+      return { ok: false, error: error?.message || String(error) };
+    }
+    state.error = '';
+    syncAbsStarred();
+    persist();
+    emit();
+    return { ok: true, starred: next };
   }
   const next = !song.starred;
   try {

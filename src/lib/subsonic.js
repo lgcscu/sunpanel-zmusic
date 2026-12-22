@@ -4,22 +4,98 @@
  * - JSON 接口走 Sun-Panel 的 network.request 后端透传，避免浏览器跨域问题；
  * - 音频流与封面是二进制资源，由浏览器直接访问用户配置的「播放地址」。
  * - 认证使用 Subsonic token（md5(password + salt)），请求中不出现明文密码。
+ * - 密码 / API 密钥在存储层加密，读取时还原为明文供本文件与 ABS 适配层使用。
  */
+
+import { decryptSecrets, encryptSecrets } from './secret-store.js';
 
 export const CLIENT_NAME = 'sunpanel-zmusic';
 export const API_VERSION = '1.16.1';
 export const CONFIG_NODE = 'config';
 export const CONFIG_KEY = 'zmusic';
+export const LIBRARY_SLOTS = ['lib1', 'lib2', 'lib3'];
 
-const DEFAULT_CONFIG = {
+export const DEFAULT_LIBRARY = {
+  /** subsonic = 极音乐/Navidrome（账号密码），audiobookshelf = 官方 API（Bearer Token） */
+  type: 'subsonic',
   apiBase: '',
   streamBase: '',
   username: '',
   password: '',
+  /** Audiobookshelf 用户 API Token（config → users → 点击账号可见） */
+  token: '',
+};
+
+const DEFAULT_CONFIG = {
+  ...DEFAULT_LIBRARY,
+  activeLibrary: 'lib1',
+  libraries: {
+    lib1: { ...DEFAULT_LIBRARY },
+    lib2: { ...DEFAULT_LIBRARY },
+    lib3: { ...DEFAULT_LIBRARY },
+  },
+  cardSolidColor: '#101827',
+  /** 深色纯色底色的不透明度（百分比，10~100），用于透出桌面壁纸 */
+  cardSolidOpacity: 100,
   showCover: true,
   showControls: true,
   autoOpen: false,
+  coverStyle: 'square',
+  showLyrics: true,
+  showFavorite: true,
+  cardTone: 'system',
+  cardRadius: 'system',
+  controlsMode: 'hover',
+  brandIcon: 'zmusic',
+  connectionCollapsed: false,
 };
+
+/** 槽位类型固定：1 / 2 只走 Subsonic 兼容协议，3 只走 Audiobookshelf 官方 API */
+const LIBRARY_SLOT_DEFAULTS = {
+  lib1: { type: 'subsonic' },
+  lib2: { type: 'subsonic' },
+  lib3: { type: 'audiobookshelf' },
+};
+
+function normalizeLibrary(raw, defaults = {}) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  // 以槽位类型为准，忽略配置里残留的 type，避免媒体库 1 / 2 被误判成 ABS 而显示 API 密钥；
+  // 旧版扁平配置（无槽位默认值）仍按账号密码 / type 自动迁移
+  const type = defaults.type
+    || ((value.username || value.password) ? 'subsonic' : value.type)
+    || 'subsonic';
+  return { ...DEFAULT_LIBRARY, ...defaults, ...value, type };
+}
+
+/**
+ * 统一配置结构：
+ * - 新版保存 libraries.lib1 / lib2 / lib3 与 activeLibrary；
+ * - 同时在顶层展开当前选中媒体库的连接字段，兼容原有读取 config.apiBase 的代码；
+ * - 自动把旧版扁平配置迁移到媒体库 1，不丢失既有连接信息。
+ */
+export function normalizeConfig(raw) {
+  const merged = { ...DEFAULT_CONFIG, ...(raw && typeof raw === 'object' ? raw : {}) };
+  const libraries = raw?.libraries && typeof raw.libraries === 'object'
+    ? {
+      lib1: normalizeLibrary(raw.libraries.lib1, LIBRARY_SLOT_DEFAULTS.lib1),
+      lib2: normalizeLibrary(raw.libraries.lib2, LIBRARY_SLOT_DEFAULTS.lib2),
+      lib3: normalizeLibrary(raw.libraries.lib3, LIBRARY_SLOT_DEFAULTS.lib3),
+    }
+    : {
+      lib1: normalizeLibrary(raw),
+      lib2: normalizeLibrary(),
+      lib3: normalizeLibrary(null, LIBRARY_SLOT_DEFAULTS.lib3),
+    };
+  const activeLibrary = LIBRARY_SLOTS.includes(merged.activeLibrary)
+    ? merged.activeLibrary
+    : 'lib1';
+  return {
+    ...merged,
+    activeLibrary,
+    libraries,
+    ...libraries[activeLibrary],
+  };
+}
 
 /* ------------------------------------------------------------------ */
 /* MD5（Subsonic token 认证）                                           */
@@ -128,7 +204,8 @@ export async function loadConfig(api) {
   try {
     const raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
     if (!raw || typeof raw !== 'object') return null;
-    return { ...DEFAULT_CONFIG, ...raw };
+    // 密文 → 明文：兼容旧版明文配置（无加密前缀时原样返回）
+    return normalizeConfig(await decryptSecrets(raw));
   } catch (error) {
     console.warn('[zmusic] 读取配置失败', error);
     return null;
@@ -137,21 +214,33 @@ export async function loadConfig(api) {
 
 export async function saveConfig(api, config) {
   if (!api || !api.dataNode) throw new Error('平台数据节点不可用');
-  await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, {
-    ...DEFAULT_CONFIG,
-    ...config,
-  });
+  // 明文 → 密文：只加密密码与 API 密钥，地址 / 账号等仍可直接在配置页展示
+  const stored = await encryptSecrets(normalizeConfig(config));
+  await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, stored);
 }
 
 export function isConfigured(config) {
-  return Boolean(config && normalizeBase(config.apiBase) && config.username && config.password);
+  if (!config || !normalizeBase(config.apiBase)) return false;
+  return libraryType(config) === 'audiobookshelf'
+    ? Boolean(config.token)
+    : Boolean(config.username && config.password);
+}
+
+/** 当前媒体库类型：只有显式标记 audiobookshelf 才走官方 API，其余一律 Subsonic */
+export function libraryType(config) {
+  return config?.type === 'audiobookshelf' ? 'audiobookshelf' : 'subsonic';
+}
+
+export function isAbsConfig(config) {
+  return libraryType(config) === 'audiobookshelf';
 }
 
 /* ------------------------------------------------------------------ */
 /* URL 构造                                                            */
 /* ------------------------------------------------------------------ */
 
-const AUTH_TTL = 30 * 60 * 1000;
+// 认证盐值复用 6 小时：封面 URL 保持稳定，浏览器与 Navidrome 缩略图缓存可长期命中
+const AUTH_TTL = 6 * 60 * 60 * 1000;
 let authCache = { key: '', salt: '', token: '', expiresAt: 0 };
 
 /** 清空认证与封面 URL 缓存（连接配置变更时调用） */
@@ -194,7 +283,9 @@ function authQuery(config) {
  * @param {object} options binary=true 时使用播放地址且不附加 f=json
  */
 export function buildUrl(config, method, params = {}, options = {}) {
-  const base = normalizeBase(options.binary ? config.streamBase || config.apiBase : config.apiBase);
+  const base = normalizeBase(
+    options.base || (options.binary ? config.streamBase || config.apiBase : config.apiBase),
+  );
   if (!base) throw new Error('未填写服务地址');
 
   const url = new URL(`${base}/rest/${method}`);
@@ -210,16 +301,42 @@ export function buildUrl(config, method, params = {}, options = {}) {
 }
 
 const coverUrlCache = new Map();
+// 收敛封面尺寸档位：减少 Navidrome 首次生成缩略图的规格数量，提高命中率
+const COVER_SIZE_TIERS = [200, 300, 512];
 
-export function getCoverUrl(config, id, size = 300) {
+function normalizeCoverSize(size) {
+  const value = Number(size) || 300;
+  return COVER_SIZE_TIERS.reduce(
+    (best, tier) => (Math.abs(tier - value) < Math.abs(best - value) ? tier : best),
+    300,
+  );
+}
+
+/**
+ * 生成封面 URL；baseOverride 用于失败时切换备选地址（apiBase ↔ streamBase）。
+ * token 复用 6 小时 + 固定尺寸档位，可显著减少 Navidrome 封面重复生成与下载。
+ */
+export function getCoverUrl(config, id, size = 300, baseOverride = '') {
   if (!config || !id) return '';
-  const cacheKey = `${config.username}|${md5(config.password)}|${config.apiBase}|${config.streamBase}|${id}|${size}`;
+  const tier = normalizeCoverSize(size);
+  const base = baseOverride || config.streamBase || config.apiBase;
+  const cacheKey = `${config.username}|${md5(config.password)}|${base}|${id}|${tier}`;
   const cached = coverUrlCache.get(cacheKey);
   if (cached) return cached;
-  const url = buildUrl(config, 'getCoverArt', { id, size }, { binary: true });
+  const url = buildUrl(config, 'getCoverArt', { id, size: tier }, { binary: true, base });
   if (coverUrlCache.size > 500) coverUrlCache.clear();
   coverUrlCache.set(cacheKey, url);
   return url;
+}
+
+/** 封面地址候选列表：优先浏览器可达的播放地址，失败时回退到服务地址 */
+export function coverUrlCandidates(config, id, size = 300) {
+  if (!config || !id) return [];
+  const primary = normalizeBase(config.streamBase || config.apiBase);
+  const secondary = normalizeBase(config.apiBase);
+  const bases = [primary];
+  if (secondary && secondary !== primary) bases.push(secondary);
+  return bases.map((base) => getCoverUrl(config, id, size, base));
 }
 
 export function getStreamUrl(config, id) {
