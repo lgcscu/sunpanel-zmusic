@@ -100,6 +100,8 @@ function forceMinifyPlugin() {
   };
 }
 export default defineConfig(async () => {
+  const { default: appConfig } = await import('./config/app.config.js');
+
   // 构建前钩子 - 生成配置文件
   if (!isDev) {
     console.log('📋 生成配置文件...');
@@ -122,6 +124,9 @@ export default defineConfig(async () => {
   return {
     root: '.',
     publicDir: 'public',
+    define: {
+      __ZMUSIC_VERSION__: JSON.stringify(appConfig.version),
+    },
     // compileLocalesPlugin 在 dev 构建时也必须启用，否则 dist/locales/*.json 不会生成，
     // 导致打包出的 zip 缺少主应用解析 $t:APP_NAME 等翻译所需的语言文件
     plugins: isDev

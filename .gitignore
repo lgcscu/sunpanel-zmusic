@@ -12,3 +12,5 @@ npm-debug.log*
 .env.*
 !.env.example
 .template-sync-info.json
+
+.preview
