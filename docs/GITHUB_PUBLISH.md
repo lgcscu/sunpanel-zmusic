@@ -2,7 +2,7 @@
 
 本文档对照 Sun-Panel 官方开发文档（<https://doc.sun-panel.top/zh_cn/micro_app_dev/publish.html>）整理，记录发布标识、商店上架资料与 GitHub Release 发布状态。
 
-> 当前状态：`v1.3.6` 已发布：GitHub `main`、tag `v1.3.6` 与 Release 附件 `lgcscu-zmusic-1.3.6.zip` 均已完成推送/上传；微应用商店上架资料（中英文简介、更新日志、5 张图集）见 [`RELEASE_NOTES_v1.3.6.md`](RELEASE_NOTES_v1.3.6.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。后续修订（应用改名「极音乐·有声书」、图标统一 240×240、商店图集收敛至 5 张）已推送 `cc8c4bb` 并替换 `v1.3.6` Release 附件（201,912 字节，公开直链 SHA-256 已核对）。
+> 当前状态：`v1.3.6` 已发布：GitHub `main`、tag `v1.3.6` 与 Release 附件 `lgcscu-zmusic-1.3.6.zip` 均已完成推送/上传；微应用商店上架资料（中英文简介、更新日志、5 张图集）见 [`RELEASE_NOTES_v1.3.6.md`](RELEASE_NOTES_v1.3.6.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。后续修订（应用改名「极音乐·有声书」、图标统一 240×240、商店图集收敛至 5 张）已推送 `cc8c4bb` 并替换 `v1.3.6` Release 附件（201,912 字节，公开直链 SHA-256 已核对）。2026-12-23 修订（Media Session、切库与刷新提速、1×full 歌词与控件、2×4 排版与标题避让、封面统一 512 档等）已推送至 `main`（`088a683`）并再次替换 `v1.3.6` Release 附件（209,151 字节，公开直链 SHA-256 已核对）。
 
 ## 1. 本次发布标识
 
@@ -68,9 +68,9 @@ v1.3.6 的核心是**双内容形态**：媒体库 1 / 2 走 Subsonic 标准协�
 ### 4.1 当前发布状态
 
 - 仓库：<https://github.com/lgcscu/sunpanel-zmusic>
-- `main` 与 tag `v1.3.6` 指向 v1.3.6 发布提交。
+- `main` 与 tag `v1.3.6` 指向 v1.3.6 修订提交。
 - Release：<https://github.com/lgcscu/sunpanel-zmusic/releases/tag/v1.3.6>
-- 附件：`lgcscu-zmusic-1.3.6.zip`（201,912 字节），直链 <https://github.com/lgcscu/sunpanel-zmusic/releases/download/v1.3.6/lgcscu-zmusic-1.3.6.zip>
+- 附件：`lgcscu-zmusic-1.3.6.zip`（209,151 字节），直链 <https://github.com/lgcscu/sunpanel-zmusic/releases/download/v1.3.6/lgcscu-zmusic-1.3.6.zip>
 - 历史版本 `v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 保留；旧标识 `lgcscu-001` 的安装包与 Release 已清理。
 
 ### 4.2 自动构建说明
@@ -117,5 +117,5 @@ unzip -p packages/lgcscu-zmusic-1.3.6.zip app.json
 ## 7. 安装包校验值（v1.3.6）
 
 - 文件：`packages/lgcscu-zmusic-1.3.6.zip`
-- 大小：201912 字节
-- SHA-256：`8aa66a216d67bafd9acf9691e7b5446bfdcd5664cd5b3757d3938339a951441d`
+- 大小：209151 字节
+- SHA-256：`e538cc4606a450ab6a273f65c94b0e14b8f372f0abe580f9dfe7d179f047ebdc`
