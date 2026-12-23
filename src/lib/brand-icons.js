@@ -8,8 +8,16 @@ export const BRAND_ICONS = {
   subsonic: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0Ij48Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSIxMiIgZmlsbD0iI2VhYjMwOCIvPjxwYXRoIGZpbGw9IiMxZjFmMWYiIGQ9Ik0xNiA1djEwLjJhMyAzIDAgMSAxLTItMi44M1Y4LjJMOSA5Ljh2Ny40YTMgMyAwIDEgMS0yLTIuODNWOC4xbDktMy4xeiIvPjwvc3ZnPg==',
 };
 
-/** 卡片图标选项：直接在选项上展示图标样式，仅保留三种 */
+/** 媒体库槽位 → 默认图标键：选择使用某个媒体库后自动对齐对应图标 */
+export const SLOT_BRAND = {
+  lib1: 'zmusic',
+  lib2: 'navidrome',
+  lib3: 'audiobookshelf',
+};
+
+/** 卡片图标选项：默认「跟随媒体库」，也可手动固定为某个品牌图标 */
 export const BRAND_ICON_CHOICES = [
+  { value: 'auto', label: 'CFG_ICON_AUTO', icon: null },
   { value: 'zmusic', label: '极音乐', icon: BRAND_ICONS.zmusic },
   { value: 'navidrome', label: 'Navidrome', icon: BRAND_ICONS.navidrome },
   { value: 'audiobookshelf', label: 'Audiobookshelf', icon: BRAND_ICONS.audiobookshelf },

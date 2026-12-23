@@ -199,24 +199,56 @@ export function normalizeBase(value) {
   return base;
 }
 
-export async function loadConfig(api) {
-  if (!api || !api.dataNode) return null;
-  try {
-    const raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
-    if (!raw || typeof raw !== 'object') return null;
-    // 密文 → 明文：兼容旧版明文配置（无加密前缀时原样返回）
-    return normalizeConfig(await decryptSecrets(raw));
-  } catch (error) {
-    console.warn('[zmusic] 读取配置失败', error);
-    return null;
-  }
+/**
+ * 配置内存缓存：页面与卡片共用同一模块实例时，设置页打开、卡片初始化与保存后回读
+ * 直接命中内存，不必反复跨平台桥读取 dataNode 并重复解密。
+ */
+const configCache = { value: null, promise: null };
+
+/** 缓存已保存/已读取的明文配置（调用方传入的配置应为独立副本） */
+export function primeConfigCache(config) {
+  const next = config && typeof config === 'object' ? normalizeConfig(config) : null;
+  configCache.value = next;
+  configCache.promise = null;
+  return next;
+}
+
+export function loadConfig(api) {
+  if (!api || !api.dataNode) return Promise.resolve(null);
+  if (configCache.value) return Promise.resolve(configCache.value);
+  if (configCache.promise) return configCache.promise;
+  const promise = (async () => {
+    try {
+      const raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
+      if (!raw || typeof raw !== 'object') return null;
+      // 密文 → 明文：兼容旧版明文配置（无加密前缀时原样返回）
+      const config = normalizeConfig(await decryptSecrets(raw));
+      configCache.value = config;
+      return config;
+    } catch (error) {
+      console.warn('[zmusic] 读取配置失败', error);
+      return null;
+    }
+  })();
+  configCache.promise = promise;
+  promise.then(
+    () => {
+      if (configCache.promise === promise) configCache.promise = null;
+    },
+    () => {
+      if (configCache.promise === promise) configCache.promise = null;
+    },
+  );
+  return promise;
 }
 
 export async function saveConfig(api, config) {
   if (!api || !api.dataNode) throw new Error('平台数据节点不可用');
   // 明文 → 密文：只加密密码与 API 密钥，地址 / 账号等仍可直接在配置页展示
-  const stored = await encryptSecrets(normalizeConfig(config));
+  const normalized = normalizeConfig(config);
+  const stored = await encryptSecrets(normalized);
   await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, stored);
+  primeConfigCache(normalized);
 }
 
 export function isConfigured(config) {
@@ -301,15 +333,12 @@ export function buildUrl(config, method, params = {}, options = {}) {
 }
 
 const coverUrlCache = new Map();
-// 收敛封面尺寸档位：减少 Navidrome 首次生成缩略图的规格数量，提高命中率
-const COVER_SIZE_TIERS = [200, 300, 512];
+// 所有卡片与预加载统一使用 512 档：服务端与浏览器只生成/缓存一张缩略图，
+// 2x2、2x4、4x4、1xfull 与紧凑卡片之间共享同一缓存，避免不同尺寸重复生成首图。
+const COVER_SIZE_TIERS = [512];
 
-function normalizeCoverSize(size) {
-  const value = Number(size) || 300;
-  return COVER_SIZE_TIERS.reduce(
-    (best, tier) => (Math.abs(tier - value) < Math.abs(best - value) ? tier : best),
-    300,
-  );
+function normalizeCoverSize(_size) {
+  return COVER_SIZE_TIERS[0];
 }
 
 /**

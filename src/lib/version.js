@@ -1,13 +1,17 @@
 /* global __ZMUSIC_VERSION__ */
+import appConfig from '../../config/app.config.js';
 
 /**
  * 插件版本与更新检查
- * 版本号由 vite.config.js 从 config/app.config.js 注入，保证与 app.json 一致。
+ * 构建态由 vite.config.js 注入 __ZMUSIC_VERSION__；开发者测试模式（Vite dev）
+ * 不注入该宏，直接回退到 config/app.config.js 的 version，保证与 app.json 一致。
+ * 全程使用 Sun-Panel 平台 API（localCache.user / network.request），
+ * 不直接调用浏览器原生存储与网络方法。
  */
 
 export const APP_VERSION = typeof __ZMUSIC_VERSION__ !== 'undefined'
   ? String(__ZMUSIC_VERSION__)
-  : '1.3.3';
+  : String(appConfig.version);
 
 export const RELEASE_PAGE_URL = 'https://github.com/lgcscu/sunpanel-zmusic/releases/latest';
 const UPDATE_CHECK_URL = 'https://api.github.com/repos/lgcscu/sunpanel-zmusic/releases/latest';
@@ -26,61 +30,47 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-export function isVersionDismissed(version) {
+/** 从用户级缓存读取已忽略的版本号 */
+export async function isVersionDismissed(version, api) {
   try {
-    return localStorage.getItem(DISMISSED_KEY) === version;
+    if (!api?.localCache?.user?.get) return false;
+    const value = await api.localCache.user.get(DISMISSED_KEY);
+    return value === version;
   } catch {
     return false;
   }
 }
 
-export function dismissVersion(version) {
+/** 将已忽略的版本号写入用户级缓存 */
+export async function dismissVersion(version, api) {
   try {
-    localStorage.setItem(DISMISSED_KEY, version);
+    if (!api?.localCache?.user?.set) return;
+    await api.localCache.user.set(DISMISSED_KEY, version);
   } catch {
-    // 忽略隐私模式下的存储失败
+    // 缓存写入失败不影响正常使用
   }
 }
 
-/** 查询 GitHub 最新 Release；失败静默返回 null，不影响正常使用 */
-export async function checkLatestVersion(api, timeoutMs = 5000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+/** 查询 GitHub 最新 Release；统一走平台网络透传，失败静默返回 null */
+export async function checkLatestVersion(api) {
+  if (!api?.network?.request) return null;
   try {
-    let data = null;
-    if (api?.network?.request) {
-      try {
-        const payload = await api.network.request({
-          request: {
-            targetUrl: UPDATE_CHECK_URL,
-            method: 'GET',
-            headers: { Accept: 'application/vnd.github+json' },
-          },
-        });
-        const body = typeof payload === 'string' ? JSON.parse(payload) : payload?.data || payload;
-        if (body?.tag_name) data = body;
-      } catch {
-        // 后端透传失败时改用浏览器直接请求（GitHub API 允许跨域）
-      }
-    }
-    if (!data) {
-      const response = await fetch(UPDATE_CHECK_URL, {
-        signal: controller.signal,
+    const payload = await api.network.request({
+      request: {
+        targetUrl: UPDATE_CHECK_URL,
+        method: 'GET',
         headers: { Accept: 'application/vnd.github+json' },
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      data = await response.json();
-    }
-    const latest = String(data?.tag_name || '').replace(/^v/i, '');
+      },
+    });
+    const body = typeof payload === 'string' ? JSON.parse(payload) : payload?.data || payload;
+    const latest = String(body?.tag_name || '').replace(/^v/i, '');
     if (!latest) return null;
     return {
       latest,
-      url: data?.html_url || RELEASE_PAGE_URL,
+      url: body?.html_url || RELEASE_PAGE_URL,
       newer: compareVersions(latest, APP_VERSION) > 0,
     };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }

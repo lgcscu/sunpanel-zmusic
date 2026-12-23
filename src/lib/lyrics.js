@@ -4,8 +4,13 @@
  * 运行时会依次尝试：
  *   1. getLyricsBySongId —— OpenSubsonic songLyrics 扩展，可返回逐行带时间戳的歌词；
  *   2. getLyrics —— Subsonic 经典接口，按 歌手 + 歌名 返回纯文本或 LRC 文本。
- * 支持逐行时间戳、行结束时间（end）以及增强 LRC / OpenSubsonic 词级时间戳，
- * 用于逐字渐进着色；两者都不可用或无歌词时由播放器状态降级为空歌词，不影响播放。
+ *
+ * 时间轴规范（参考 lrc-kit / Musly / OpenSubsonic structuredLyrics）：
+ *   - 行起点严格来自时间戳，行终点取「下一行起点 - 1ms」，最后一行取歌曲时长或 start + 5s；
+ *   - 支持 LRC [offset:±N]（毫秒，正值表示歌词提前）与 OpenSubsonic offset；
+ *   - 只有真实词级时间戳（增强 LRC <mm:ss.xx> / line.words）才保留 words，
+ *     否则不做按字数均摊的假逐字动画，由渲染层做整行平滑强调；
+ *   - 渲染时钟统一使用 audio.currentTime，避免 timeupdate 节流（约 4Hz）造成滞后或跳变。
  */
 
 import { asArray } from './subsonic.js';
@@ -47,34 +52,87 @@ function parseInlineWords(content, lineStart) {
   return words.length > 0 ? words : null;
 }
 
+/**
+ * 统一规范化时间轴：行区间无缝衔接、词级 cue 补齐 end、剔除假逐字。
+ * duration 为歌曲总时长（秒），未知时末行按 start + 5s 收尾。
+ */
+export function normalizeLyricsLines(parsed, duration = 0) {
+  if (!parsed || !Array.isArray(parsed.lines) || parsed.lines.length === 0) return parsed;
+  const lines = parsed.lines
+    .map((line) => ({
+      time: Math.max(0, Number(line.time) || 0),
+      text: String(line.text || '').trim(),
+      ...(line.end != null ? { end: Math.max(0, Number(line.end) || 0) } : {}),
+      ...(Array.isArray(line.words) && line.words.length ? { words: line.words } : {}),
+    }))
+    .filter((line) => line.text)
+    .sort((a, b) => a.time - b.time);
+
+  lines.forEach((line, index) => {
+    const next = lines[index + 1];
+    const limit = next
+      ? next.time - 0.001
+      : (Number(duration) > 0 ? Math.max(Number(duration), line.time) : line.time + 5);
+    let end = line.end != null && line.end > line.time ? Math.min(line.end, limit) : limit;
+    if (!(end > line.time + 0.05)) end = line.time + 0.5;
+    line.end = end;
+
+    if (line.words && line.words.length) {
+      const words = line.words
+        .map((word) => ({
+          time: Math.max(line.time, Number(word.time) || 0),
+          end: word.end != null ? Number(word.end) || 0 : null,
+          text: String(word.text || '').trim(),
+        }))
+        .filter((word) => word.text)
+        .sort((a, b) => a.time - b.time);
+      words.forEach((word, wordIndex) => {
+        const nextWord = words[wordIndex + 1];
+        word.end = nextWord ? Math.min(nextWord.time, end) : end;
+        if (!(word.end > word.time)) word.end = Math.min(end, word.time + 0.15);
+      });
+      line.words = words;
+      line.wordSynced = true;
+    } else {
+      delete line.words;
+      line.wordSynced = false;
+    }
+  });
+
+  return { ...parsed, lines };
+}
+
 /** 解析 LRC 文本为逐行歌词；时间统一为秒 */
 export function parseLrc(text) {
+  const raw = String(text || '');
+  const offsetMatch = /\[offset:\s*([+-]?\d+)\s*\]/i.exec(raw);
+  const offsetMs = offsetMatch ? Number(offsetMatch[1]) : 0;
+  const offsetSec = Number.isFinite(offsetMs) ? offsetMs / 1000 : 0;
+
   const lines = [];
-  String(text || '')
-    .split(/\r?\n/)
-    .forEach((raw) => {
-      LRC_TAG.lastIndex = 0;
-      const stamps = [];
-      let match = LRC_TAG.exec(raw);
-      while (match) {
-        stamps.push(stampToSeconds(match[1], match[2], match[3]));
-        match = LRC_TAG.exec(raw);
-      }
-      if (stamps.length === 0) return;
-      const content = raw.replace(LRC_TAG, '').trim();
-      if (!content) return;
-      stamps.forEach((time) => {
-        const words = parseInlineWords(content, time);
-        lines.push({
-          time,
-          text: words ? words.map((w) => w.text).join('') : content,
-          words,
-        });
+  raw.split(/\r?\n/).forEach((row) => {
+    LRC_TAG.lastIndex = 0;
+    const stamps = [];
+    let match = LRC_TAG.exec(row);
+    while (match) {
+      stamps.push(Math.max(0, stampToSeconds(match[1], match[2], match[3]) - offsetSec));
+      match = LRC_TAG.exec(row);
+    }
+    if (stamps.length === 0) return;
+    const content = row.replace(LRC_TAG, '').trim();
+    if (!content) return;
+    stamps.forEach((time) => {
+      const words = parseInlineWords(content, time);
+      lines.push({
+        time,
+        text: words ? words.map((w) => w.text).join('') : content,
+        ...(words ? { words } : {}),
       });
     });
+  });
   if (lines.length === 0) return null;
   lines.sort((a, b) => a.time - b.time);
-  return { synced: true, lines };
+  return normalizeLyricsLines({ synced: true, lines });
 }
 
 /** 纯文本歌词按行拆分 */
@@ -85,7 +143,7 @@ export function parsePlainLyrics(text) {
     .filter(Boolean)
     .map((line) => ({ time: 0, text: line }));
   if (lines.length === 0) return null;
-  return { synced: false, lines };
+  return normalizeLyricsLines({ synced: false, lines });
 }
 
 function parseWordCues(value) {
@@ -94,6 +152,7 @@ function parseWordCues(value) {
   const words = list
     .map((item) => ({
       time: Math.max(0, (Number(item?.start ?? item?.time) || 0) / 1000),
+      end: item?.end != null ? (Number(item.end) || 0) / 1000 : null,
       text: String(item?.value ?? item?.text ?? '').trim(),
     }))
     .filter((word) => word.text);
@@ -125,7 +184,7 @@ export function parseStructuredLyrics(response) {
         };
       })
       .filter((line) => line.text);
-    if (lines.length > 0) return { synced: true, lines };
+    if (lines.length > 0) return normalizeLyricsLines({ synced: true, lines });
   }
 
   const plain = list.find((item) => asArray(item.line).length > 0);
@@ -133,7 +192,7 @@ export function parseStructuredLyrics(response) {
     const lines = asArray(plain.line)
       .map((line) => ({ time: 0, text: String(line?.value ?? '').trim() }))
       .filter((line) => line.text);
-    if (lines.length > 0) return { synced: false, lines };
+    if (lines.length > 0) return normalizeLyricsLines({ synced: false, lines });
   }
   return null;
 }

@@ -54,11 +54,23 @@ function xorTransform(bytes, scope) {
   return out;
 }
 
-async function aesKey(scope) {
+const aesKeyCache = new Map();
+
+/** 按 scope 缓存派生密钥：同一轮保存/读取通常涉及多个字段，避免重复 SHA-256 与 importKey */
+function aesKey(scope) {
   const subtle = globalThis.crypto?.subtle;
-  if (!subtle?.digest || !subtle?.importKey) return null;
-  const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`${KEY_MATERIAL}|${scope}`));
-  return subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  if (!subtle?.digest || !subtle?.importKey) return Promise.resolve(null);
+  const cached = aesKeyCache.get(scope);
+  if (cached) return cached;
+  const task = (async () => {
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`${KEY_MATERIAL}|${scope}`));
+    return subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  })().catch(() => {
+    aesKeyCache.delete(scope);
+    return null;
+  });
+  aesKeyCache.set(scope, task);
+  return task;
 }
 
 /** 加密单个凭证；空值保持空字符串，便于「未配置」判断 */
@@ -142,13 +154,21 @@ function scopePairs(config) {
 async function mapSecrets(raw, transform) {
   if (!raw || typeof raw !== 'object') return raw;
   const next = copiedConfig(raw);
+  const tasks = [];
   for (const [scope, holder] of scopePairs(next)) {
     for (const field of SECRET_FIELDS) {
       if (typeof holder[field] === 'string' && holder[field]) {
-        holder[field] = await transform(holder[field], `${scope}:${field}`);
+        const value = holder[field];
+        tasks.push(
+          Promise.resolve(transform(value, `${scope}:${field}`)).then((result) => {
+            holder[field] = result;
+          }),
+        );
       }
     }
   }
+  // 各字段的加/解密彼此独立：并行执行，缩短设置页保存与卡片初始化等待
+  if (tasks.length > 0) await Promise.all(tasks);
   return next;
 }
 

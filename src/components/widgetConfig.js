@@ -10,7 +10,7 @@ import {
 } from '../lib/subsonic.js';
 import * as player from '../lib/player.js';
 import { absTestConnection } from '../lib/audiobookshelf.js';
-import { BRAND_ICON_CHOICES, BRAND_ICONS, LIBRARY_PRESETS, CARD_COLOR_SWATCHES } from '../lib/brand-icons.js';
+import { BRAND_ICON_CHOICES, BRAND_ICONS, LIBRARY_PRESETS, SLOT_BRAND, CARD_COLOR_SWATCHES } from '../lib/brand-icons.js';
 import {
   APP_VERSION,
   RELEASE_PAGE_URL,
@@ -80,7 +80,7 @@ export class WidgetConfig extends SunPanelPageElement {
       cardTone: widgetConfig.cardTone ?? saved?.cardTone ?? 'system',
       cardRadius: widgetConfig.cardRadius ?? saved?.cardRadius ?? 'system',
       controlsMode: widgetConfig.controlsMode ?? saved?.controlsMode ?? 'hover',
-      brandIcon: widgetConfig.brandIcon ?? saved?.brandIcon ?? 'zmusic',
+      brandIcon: widgetConfig.brandIcon ?? saved?.brandIcon ?? 'auto',
       cardSolidColor: widgetConfig.cardSolidColor ?? saved?.cardSolidColor ?? '#101827',
       cardSolidOpacity: widgetConfig.cardSolidOpacity ?? saved?.cardSolidOpacity ?? 100,
       connectionCollapsed: widgetConfig.connectionCollapsed ?? saved?.connectionCollapsed ?? false,
@@ -164,9 +164,35 @@ export class WidgetConfig extends SunPanelPageElement {
     try {
       const collapsed = !this.connectionsExpanded;
       const form = normalizeConfig({ ...this.form, connectionCollapsed: collapsed });
-      await saveConfig(this.spCtx.api, form);
+      // 先同步切换卡片，等浏览器实际绘制出新状态后再写入平台存储
+      // （平台数据保存可能短暂阻塞主线程：单帧 rAF 在绘制前就会恢复执行，需等第二帧）
+      const refreshPromise = player.refreshConfig(form);
+      await new Promise((resolve) => {
+        const timer = this.spCtx?.api?.timer;
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(done);
+            if (timer?.setTimeout) timer.setTimeout(done, 48);
+          });
+          // 页面在后台时 rAF 可能暂停，用定时器兜底避免保存被无限延后
+          if (timer?.setTimeout) timer.setTimeout(done, 180);
+        } else if (timer?.setTimeout) {
+          timer.setTimeout(done, 0);
+        } else {
+          done();
+        }
+      });
+      // 卡片配置写入与全局配置写入互不依赖：并行发出，缩短保存总耗时
+      const previousWidgetInfo = this.widgetInfo;
+      const saveTasks = [refreshPromise, saveConfig(this.spCtx.api, form)];
       if (this.widgetInfo && this.widgetInfo.widgetId) {
-        await this.spCtx.api.widget.save({
+        saveTasks.push(this.spCtx.api.widget.save({
           ...this.widgetInfo,
           config: {
             ...(this.widgetInfo.config || {}),
@@ -180,16 +206,36 @@ export class WidgetConfig extends SunPanelPageElement {
             cardRadius: form.cardRadius,
             controlsMode: form.controlsMode,
             brandIcon: form.brandIcon,
+            activeLibrary: form.activeLibrary,
             cardSolidColor: form.cardSolidColor,
             cardSolidOpacity: form.cardSolidOpacity,
             connectionCollapsed: collapsed,
           },
-        });
+        }));
       }
-      await player.refreshConfig();
+      const results = await Promise.allSettled(saveTasks);
+      const failed = results.find((item) => item.status === 'rejected');
+      if (failed) {
+        // 等待其余写入结束后再回滚平台侧卡片配置，避免晚到的写入覆盖回滚结果
+        if (previousWidgetInfo && this.widgetInfo && this.widgetInfo.widgetId) {
+          try {
+            await this.spCtx.api.widget.save(previousWidgetInfo);
+          } catch {
+            // 回滚失败不影响错误提示
+          }
+        }
+        throw failed.reason || new Error('保存失败');
+      }
       this.message = '';
       this.spCtx?.api?.window?.close?.();
     } catch (error) {
+      // 持久化失败时将卡片恢复为平台已保存的配置，避免界面与存储不一致
+      try {
+        const persisted = await loadConfig(this.spCtx?.api);
+        if (persisted) await player.refreshConfig(persisted);
+      } catch {
+        // 回滚失败不影响错误提示
+      }
       this.message = error && error.message ? error.message : String(error);
     } finally {
       this.saving = false;
@@ -198,15 +244,16 @@ export class WidgetConfig extends SunPanelPageElement {
   }
 
   async _checkUpdate() {
-    const result = await checkLatestVersion(this.spCtx?.api);
-    if (result?.newer && !isVersionDismissed(result.latest)) {
+    const api = this.spCtx?.api;
+    const result = await checkLatestVersion(api);
+    if (result?.newer && !(await isVersionDismissed(result.latest, api))) {
       this.updateInfo = result;
       this.requestUpdate();
     }
   }
 
-  _dismissUpdate() {
-    if (this.updateInfo) dismissVersion(this.updateInfo.latest);
+  async _dismissUpdate() {
+    if (this.updateInfo) await dismissVersion(this.updateInfo.latest, this.spCtx?.api);
     this.updateInfo = null;
     this.requestUpdate();
   }
@@ -363,17 +410,19 @@ export class WidgetConfig extends SunPanelPageElement {
     </div>`;
   }
 
-  /** 卡片图标选项：直接在按钮上展示图标样式 */
+  /** 卡片图标选项：默认跟随当前选中的媒体库；手动选择后固定为用户指定图标 */
   _brandIconGroup() {
+    const autoIcon = BRAND_ICONS[SLOT_BRAND[this.form.activeLibrary] || 'zmusic'];
     return html`<div class="brand-options">
       ${BRAND_ICON_CHOICES.map(
     (option) => html`<button
           type="button"
           class="brand-option ${this.form.brandIcon === option.value ? 'active' : ''}"
+          title=${option.value === 'auto' ? this.t('CFG_ICON_AUTO_HINT') : option.label}
           @click=${() => this._update('brandIcon', option.value)}
         >
-          <img src=${option.icon} alt="" />
-          <span>${option.label}</span>
+          <img src=${option.value === 'auto' ? autoIcon : option.icon} alt="" />
+          <span>${option.value === 'auto' ? this.t('CFG_ICON_AUTO') : option.label}</span>
         </button>`,
   )}
     </div>`;
@@ -433,7 +482,10 @@ export class WidgetConfig extends SunPanelPageElement {
         : 'linear-gradient(150deg, rgba(15,20,32,0.72), rgba(15,20,32,0.52))';
     const bgSize = tone === 'solid' ? 'auto, 12px 12px' : 'auto';
     const blur = tone === 'solid' ? 'none' : 'blur(14px) saturate(1.15)';
-    const icon = BRAND_ICONS[this.form.brandIcon] || BRAND_ICONS.zmusic;
+    const iconKey = this.form.brandIcon === 'auto'
+      ? (SLOT_BRAND[this.form.activeLibrary] || 'zmusic')
+      : this.form.brandIcon;
+    const icon = BRAND_ICONS[iconKey] || BRAND_ICONS.zmusic;
     return html`<div class="tone-preview-wrap">
       <div
         class="tone-preview"
