@@ -162,6 +162,11 @@ export async function absGetItem(api, config, itemId) {
   return absCall(api, config, `/api/items/${encodeURIComponent(itemId)}?expanded=1`);
 }
 
+/** 书籍基础信息（不带 expanded）：列表卡片只需 media.metadata / coverPath，响应体积与耗时远小于详情 */
+export async function absGetItemBasic(api, config, itemId) {
+  return absCall(api, config, `/api/items/${encodeURIComponent(itemId)}`);
+}
+
 /** 系列书籍：ABS 的 series（results[].books 为该系列下的 libraryItem） */
 export async function absGetSeries(api, config, libraryId, limit = 100) {
   const data = await absCall(api, config,
@@ -175,19 +180,58 @@ export async function absGetAllBookmarks(api, config) {
   return Array.isArray(data?.bookmarks) ? data.bookmarks : [];
 }
 
-/** 继续收听列表（首页「最近播放」） */
+/** 继续收听列表（首页「最近播放」）；注意返回项不含 progress 字段 */
 export async function absGetItemsInProgress(api, config, limit = 20) {
   const data = await absCall(api, config, `/api/me/items-in-progress?limit=${limit}`);
   return Array.isArray(data?.libraryItems) ? data.libraryItems : [];
 }
 
-/** 上报播放进度：currentTime 为整本书的绝对秒数 */
+/**
+ * 全部播放进度：GET /api/me/progress。
+ * items-in-progress 返回的 libraryItems 由 toOldJSONMinified 构造，不含 progress；
+ * 真实进度（currentTime / duration / progress / isFinished / lastUpdate）只在此接口返回。
+ */
+export async function absGetAllProgress(api, config) {
+  const data = await absCall(api, config, '/api/me/progress');
+  return Array.isArray(data?.mediaProgress) ? data.mediaProgress : [];
+}
+
+/** 归一化单条进度：兼容 0~1 与 0~100 两种 progress 表示，并用 currentTime/duration 兜底 */
+export function absNormalizeProgress(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const duration = Math.max(0, Number(raw.duration) || 0);
+  const currentTime = Math.max(0, Number(raw.currentTime) || 0);
+  const value = Number(raw.progress);
+  let ratio = Number.isFinite(value) ? value : (duration > 0 ? currentTime / duration : 0);
+  if (ratio > 1) ratio /= 100;
+  ratio = Math.max(0, Math.min(1, ratio));
+  if (duration > 0 && currentTime > 0 && (!Number.isFinite(value) || ratio <= 0)) {
+    ratio = Math.min(1, currentTime / duration);
+  }
+  return {
+    currentTime,
+    duration,
+    percent: ratio * 100,
+    isFinished: Boolean(raw.isFinished),
+    lastUpdate: Number(raw.lastUpdate) || 0,
+    hideFromContinueListening: Boolean(raw.hideFromContinueListening),
+  };
+}
+
+/**
+ * 上报播放进度（官方 PATCH /api/me/progress/:libraryItemId）：
+ * currentTime 为整本书的绝对秒数，progress 为 0~1（与官方 MediaProgress.progress 一致）；
+ * 服务端按 duration 与 currentTime 自动维护进度，并在剩余不足 10 秒时标记 isFinished。
+ */
 export async function absPatchProgress(api, config, itemId, currentTime, duration) {
+  const time = Math.max(0, Number(currentTime) || 0);
+  const dur = Math.max(0, Number(duration) || 0);
   return absCall(api, config, `/api/me/progress/${encodeURIComponent(itemId)}`, {
     method: 'PATCH',
     body: {
-      currentTime: Math.max(0, Number(currentTime) || 0),
-      duration: Math.max(0, Number(duration) || 0),
+      currentTime: time,
+      duration: dur,
+      progress: dur > 0 ? Math.min(1, time / dur) : 0,
     },
   });
 }
@@ -289,9 +333,10 @@ export function absSongStreamUrl(config, song) {
   return path ? absResourceUrl(config, path) : '';
 }
 
-/** 乐库页书籍卡片用：复用专辑卡片形状 */
-export function absItemToAlbum(config, item) {
+/** 乐库页书籍卡片用：复用专辑卡片形状，并附上真实播放进度 */
+export function absItemToAlbum(config, item, progressRaw = null) {
   const meta = absBookMeta(item);
+  const progress = absNormalizeProgress(progressRaw || item?.media?.progress || null);
   return {
     id: item.id,
     name: meta.title,
@@ -301,6 +346,7 @@ export function absItemToAlbum(config, item) {
     songCount: meta.chapters.length || Number(item?.media?.numChapters) || 0,
     duration: meta.duration,
     subtitle: [meta.author, meta.narrator && `演播：${meta.narrator}`].filter(Boolean).join(' · '),
+    progress,
     abs: true,
   };
 }

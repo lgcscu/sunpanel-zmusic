@@ -13,10 +13,13 @@ import {
   getCoverUrl,
   coverUrlCandidates,
   loadConfig,
+  normalizeConfig,
   subsonicCall,
   clearUrlCache,
   asArray,
   isAbsConfig,
+  isConfigured,
+  md5,
   formatDuration,
 } from './subsonic.js';
 import {
@@ -26,14 +29,17 @@ import {
   absCreateBookmark,
   absDeleteBookmark,
   absPatchProgress,
+  absGetItemsInProgress,
   absSongStreamUrl,
   absItemToSongs,
   absBookMeta,
 } from './audiobookshelf.js';
-import { parseStructuredLyrics, parseLegacyLyrics } from './lyrics.js';
+import { parseStructuredLyrics, parseLegacyLyrics, normalizeLyricsLines } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
 
 const CACHE_KEY = 'zmusic-player-state';
+const RECENT_KEY = 'zmusic-recent-by-slot';
+const LYRIC_OFFSET_KEY = 'zmusic-lyric-offset';
 const TIME_EMIT_STEP = 0.25;
 const LYRICS_CACHE_MAX = 40;
 
@@ -56,6 +62,8 @@ const initialState = {
   /** 当前有声书的书签（红心/收藏） */
   bookmarks: [],
   timer: emptyTimer(),
+  /** 配置版本号：设置页保存后自增，卡片据此立即同步外观与媒体库图标 */
+  configRevision: 0,
 };
 
 function emptyTimer() {
@@ -92,14 +100,28 @@ function normalizeTimer(saved) {
 const state = { ...initialState };
 let api = null;
 let audio = null;
-let initialized = false;
+/** 初始化只执行一次：卡片与主页面同时挂载时共用同一任务，避免重复读取平台存储 */
+let initPromise = null;
 let lastEmitTime = -1;
+let lyricOffset = 0;
 const listeners = new Set();
 
 /* 歌词缓存与能力探测 */
 const lyricsCache = new Map();
+const lyricsPending = new Map();
 const lyricsCapability = { bySongId: true, legacy: true };
 let lyricsToken = 0;
+
+/* 各媒体库槽位最近播放快照（内存）：切换媒体库时同步装载，卡片无需等待异步读取或网络 */
+const recentMemory = {};
+let recentLoaded = false;
+let recentWriteChain = Promise.resolve();
+/** 槽位切换代次：用于丢弃过期的异步装载结果 */
+let slotEpoch = 0;
+/** 当前队列实际所属的媒体库槽位：用于防止把 A 库歌曲写入 B 库快照 */
+let currentSlot = '';
+/** 各槽位最近播放的后台预热任务，避免切换时重复请求 */
+const prefetching = new Map();
 
 /* 已预加载的封面 URL，避免重复请求 */
 const preloadedCovers = new Set();
@@ -116,15 +138,17 @@ function timerNeedsTick() {
 }
 
 function stopTimerTick() {
-  if (timerInterval) {
-    clearInterval(timerInterval);
+  if (timerInterval != null) {
+    api?.timer?.clearInterval?.(timerInterval);
     timerInterval = null;
   }
 }
 
 function ensureTimerTick() {
   if (timerNeedsTick()) {
-    if (!timerInterval) timerInterval = setInterval(timerTick, 1000);
+    if (timerInterval == null && api?.timer?.setInterval) {
+      timerInterval = api.timer.setInterval(timerTick, 1000);
+    }
   } else {
     stopTimerTick();
   }
@@ -146,6 +170,7 @@ function timerTick() {
 function fireTimer() {
   stopTimerTick();
   state.timer = emptyTimer();
+  if (isAbs()) reportAbsProgress(true);
   if (audio) {
     try {
       if (state.fadeInOut) {
@@ -199,10 +224,13 @@ function persist() {
   const sourceMeta = state.source
     ? { type: state.source.type || '', id: state.source.id || '', name: state.source.name || '' }
     : null;
+  const slot = currentSlot || '';
   api.localCache.user
     .set(CACHE_KEY, {
       queue: state.queue,
       index: state.index,
+      slot,
+      fingerprint: slot ? slotFingerprint(slot) : '',
       volume: state.volume,
       fadeInOut: state.fadeInOut,
       mode: state.mode,
@@ -212,6 +240,438 @@ function persist() {
     .catch(() => {
       // 缓存失败不影响播放
     });
+  // 按槽位保存最近播放快照，供切换媒体库后自动恢复（队列属于哪个库就写哪个槽）
+  if (slot) saveRecentSnapshot(slot, sourceMeta).catch(() => {});
+}
+
+/** 同步捕获当前播放快照：Subsonic 存队列，ABS 存书籍 + 章节队列（内存用）与进度 */
+function captureRecentSnapshot(slot, sourceMeta = null) {
+  const song = currentSong();
+  if (!song) return null;
+  const fingerprint = slotFingerprint(slot);
+  const library = slotLibrary(slot);
+  if (isAbsConfig(library) || slot === 'lib3') {
+    const itemId = song?.abs?.itemId;
+    if (!itemId) return null;
+    return {
+      slot,
+      type: 'audiobookshelf',
+      fingerprint,
+      itemId,
+      currentTime: currentBookTime(song),
+      // 章节队列仅保留在内存：同一会话内切回有声书可立即显示书名与章节
+      queue: Array.isArray(state.queue) ? state.queue : [],
+      index: state.index,
+      source: state.source
+        ? { type: state.source.type || 'book', id: state.source.id || itemId, name: state.source.name || '' }
+        : null,
+    };
+  }
+  return {
+    slot,
+    type: 'subsonic',
+    fingerprint,
+    queue: Array.isArray(state.queue) ? state.queue : [],
+    index: state.index,
+    source: sourceMeta || (state.source
+      ? { type: state.source.type || '', id: state.source.id || '', name: state.source.name || '' }
+      : null),
+  };
+}
+
+/** ABS 快照落盘时去掉章节队列，只保存槽位指纹 + itemId + 播放进度 */
+function toPersistedSnapshot(snapshot) {
+  if (snapshot.type === 'audiobookshelf') {
+    return {
+      slot: snapshot.slot,
+      type: 'audiobookshelf',
+      fingerprint: snapshot.fingerprint,
+      itemId: snapshot.itemId,
+      currentTime: snapshot.currentTime,
+    };
+  }
+  return snapshot;
+}
+
+/** 串行写入最近播放快照，避免并发读改写互相覆盖；调用方无需等待 */
+function queuePersistRecent(slot, snapshot) {
+  if (!api?.localCache || !snapshot) return recentWriteChain;
+  const value = toPersistedSnapshot(snapshot);
+  recentWriteChain = recentWriteChain
+    .then(async () => {
+      const all = await api.localCache.user.get(RECENT_KEY).catch(() => null);
+      const next = { ...(all && typeof all === 'object' ? all : {}), [slot]: value };
+      await api.localCache.user.set(RECENT_KEY, next).catch(() => {});
+    })
+    .catch(() => {});
+  return recentWriteChain;
+}
+
+/** 指定槽位的连接配置（未配置槽位时回退当前生效配置） */
+function slotLibrary(slot) {
+  if (state.config?.libraries && state.config.libraries[slot]) return state.config.libraries[slot];
+  return state.config || null;
+}
+
+/** 槽位连接指纹：填入哈希后的凭据，避免把密码/密钥明文写进缓存 */
+function slotFingerprint(slot) {
+  return libraryFingerprint(slotLibrary(slot));
+}
+
+/** 队列与槽位类型一致：有声书章节带 abs，普通歌曲不带 */
+function queueMatchesLibrary(queue, slot) {
+  if (!Array.isArray(queue) || queue.length === 0) return false;
+  const abs = isAbsConfig(slotLibrary(slot)) || slot === 'lib3';
+  return queue.every((song) => (abs ? Boolean(song?.abs) : !song?.abs));
+}
+
+/** 快照是否属于该槽位且连接未变（旧版无槽位/指纹的快照直接丢弃，避免串库） */
+function snapshotMatchesSlot(slot, snap) {
+  if (!snap || typeof snap !== 'object') return false;
+  if (snap.slot !== slot) return false;
+  const fingerprint = slotFingerprint(slot);
+  if (!fingerprint || snap.fingerprint !== fingerprint) return false;
+  const abs = isAbsConfig(slotLibrary(slot)) || slot === 'lib3';
+  if ((snap.type === 'audiobookshelf') !== abs) return false;
+  return true;
+}
+
+function snapshotForSlot(slot) {
+  const snap = recentMemory[slot];
+  return snapshotMatchesSlot(slot, snap) ? snap : null;
+}
+
+/** 按媒体库槽位保存最近播放：内存立即更新，落盘异步进行 */
+async function saveRecentSnapshot(slot, sourceMeta = null) {
+  if (!api || !api.localCache || !slot) return;
+  // 只允许保存当前队列真正所属的槽位，杜绝把 B 库歌曲写进 A 库快照
+  if (!currentSlot || currentSlot !== slot) return;
+  if (state.config && (state.config.activeLibrary || 'lib1') !== slot) return;
+  const snapshot = captureRecentSnapshot(slot, sourceMeta);
+  if (!snapshot) return;
+  recentMemory[slot] = snapshot;
+  await queuePersistRecent(slot, snapshot);
+}
+
+/** 把内存快照同步写入播放状态（不发网络请求）：成功返回 true，卡片可当场刷新 */
+function applyRecentSnapshot(slot) {
+  const snap = snapshotForSlot(slot);
+  if (!snap) {
+    if (recentMemory[slot]) delete recentMemory[slot];
+    return false;
+  }
+
+  if (snap.type === 'audiobookshelf' || slot === 'lib3') {
+    const songs = Array.isArray(snap.queue) ? snap.queue : [];
+    if (!snap.itemId || songs.length === 0) return false;
+    let index = Number.isInteger(snap.index) ? snap.index : 0;
+    let startAt = 0;
+    const at = Number(snap.currentTime) || 0;
+    if (at > 0) {
+      const found = songs.findIndex((s) => at >= s.abs.startOffset && at < s.abs.endOffset);
+      if (found >= 0) {
+        index = found;
+        startAt = Math.max(0, at - songs[found].abs.startOffset);
+      }
+    }
+    index = Math.max(0, Math.min(index, songs.length - 1));
+    state.queue = songs;
+    state.index = index;
+    state.source = {
+      type: 'book',
+      id: snap.itemId,
+      name: snap.source?.name || '',
+      songs,
+    };
+    state.currentTime = startAt;
+    state.duration = Number(songs[index]?.duration) || 0;
+    state.error = '';
+    state.bookmarks = [];
+    currentSlot = slot;
+    scheduleLyrics(songs[index]);
+    preloadNeighbors();
+    return true;
+  }
+
+  const queue = Array.isArray(snap.queue) ? snap.queue : [];
+  if (queue.length === 0 || !queueMatchesLibrary(queue, slot)) return false;
+  const index = Number.isInteger(snap.index) && snap.index >= 0 && snap.index < queue.length
+    ? snap.index
+    : 0;
+  state.source = snap.source ? { ...snap.source, songs: queue } : null;
+  state.queue = queue;
+  state.index = index;
+  state.currentTime = 0;
+  state.duration = Number(queue[index]?.duration) || 0;
+  state.error = '';
+  currentSlot = slot;
+  const song = currentSong();
+  if (song) {
+    scheduleLyrics(song);
+    ensureSongCover(song);
+  }
+  preloadNeighbors();
+  return true;
+}
+
+/** 从网络拉取有声书章节与进度（不直接改状态，避免切槽后旧请求覆盖新槽） */
+async function fetchAbsBookPayload(itemId, config = state.config) {
+  const [item, bookmarks, progress] = await Promise.all([
+    absGetItem(api, config, itemId),
+    absGetBookmarks(api, config, itemId).catch(() => []),
+    absCall(api, config, `/api/me/progress/${encodeURIComponent(itemId)}`).catch(() => null),
+  ]);
+  const meta = absBookMeta(item);
+  const songs = absItemToSongs(config, item, bookmarks);
+  if (songs.length === 0) throw new Error('这本书没有可用章节');
+  let index = 0;
+  let startAt = 0;
+  if (Number(progress?.currentTime) > 0) {
+    const time = Number(progress.currentTime);
+    const found = songs.findIndex((s) => time >= s.abs.startOffset && time < s.abs.endOffset);
+    if (found >= 0) {
+      index = found;
+      startAt = Math.max(0, time - songs[found].abs.startOffset);
+    }
+  }
+  index = Math.max(0, Math.min(index, songs.length - 1));
+  return { item, meta, songs, index, startAt, bookmarks };
+}
+
+/** 把拉取到的有声书数据写入状态 */
+function applyAbsPayload(payload, slot = state.config?.activeLibrary || 'lib1') {
+  const { songs, index, startAt, bookmarks, meta } = payload;
+  state.bookmarks = bookmarks;
+  state.queue = songs;
+  state.index = index;
+  state.source = { type: 'book', id: meta?.id || songs[0]?.abs?.itemId || '', name: meta?.title || '', songs };
+  state.currentTime = startAt;
+  state.duration = Number(songs[index]?.duration) || 0;
+  state.error = '';
+  currentSlot = slot;
+  scheduleLyrics(songs[index]);
+}
+
+/**
+ * 后台预热其他媒体库槽位的最近播放快照：切换媒体库时直接命中内存，无需等待网络。
+ * 只写对应槽位的 recentMemory，不影响当前正在播放/展示的队列。
+ */
+async function prefetchRecentSlot(slot) {
+  if (!api || !state.config || !state.config.apiBase) return;
+  const libraries = state.config.libraries || {};
+  if (!libraries[slot]) return;
+  if ((state.config.activeLibrary || 'lib1') === slot) return;
+  if (snapshotForSlot(slot)) return;
+  if (prefetching.has(slot)) return prefetching.get(slot);
+  const library = libraries[slot];
+  if (!isConfigured(library)) return;
+  const config = state.config;
+  const fingerprint = slotFingerprint(slot);
+  const abs = isAbsConfig(library) || slot === 'lib3';
+  const task = (async () => {
+    try {
+      if (abs) {
+        const inProgress = await absGetItemsInProgress(api, library, 1).catch(() => []);
+        const itemId = inProgress[0]?.id;
+        if (!itemId) return;
+        const payload = await fetchAbsBookPayload(itemId, library).catch(() => null);
+        if (!payload || !state.config || state.config !== config || slotFingerprint(slot) !== fingerprint) return;
+        if (snapshotForSlot(slot)) return;
+        const offset = Number(payload.songs[payload.index]?.abs?.startOffset) || 0;
+        const snapshot = {
+          slot,
+          type: 'audiobookshelf',
+          fingerprint,
+          itemId,
+          currentTime: offset + (Number(payload.startAt) || 0),
+          queue: payload.songs,
+          index: payload.index,
+          source: {
+            type: 'book',
+            id: itemId,
+            name: payload.meta?.title || '',
+          },
+        };
+        recentMemory[slot] = snapshot;
+        queuePersistRecent(slot, snapshot);
+        return;
+      }
+      const recent = await subsonicCall(api, library, 'getAlbumList2', {
+        type: 'recent',
+        size: 1,
+      }).catch(() => null);
+      const albums = asArray(recent?.albumList2?.album);
+      if (!albums.length) return;
+      const albumRes = await subsonicCall(api, library, 'getAlbum', { id: albums[0].id }).catch(() => null);
+      const queue = asArray(albumRes?.album?.song);
+      if (!queue.length || !state.config || state.config !== config || slotFingerprint(slot) !== fingerprint) return;
+      if (snapshotForSlot(slot)) return;
+      const snapshot = {
+        slot,
+        type: 'subsonic',
+        fingerprint,
+        queue,
+        index: 0,
+        source: {
+          type: 'album',
+          id: albumRes.album?.id || albums[0].id,
+          name: albumRes.album?.name || albums[0].name || '',
+        },
+      };
+      recentMemory[slot] = snapshot;
+      queuePersistRecent(slot, snapshot);
+      // 顺带预热该槽位首曲歌词，切库后歌词区可直接呈现
+      prefetchSongLyrics(queue[0], library);
+    } catch {
+      // 预热失败只影响切换速度，不影响当前媒体库
+    }
+  })().finally(() => {
+    if (prefetching.get(slot) === task) prefetching.delete(slot);
+  });
+  prefetching.set(slot, task);
+  return task;
+}
+
+function prefetchSlotLyrics(slot) {
+  const snap = snapshotForSlot(slot);
+  if (!snap || snap.type !== 'subsonic') return;
+  const queue = Array.isArray(snap.queue) ? snap.queue : [];
+  if (queue.length === 0) return;
+  const song = queue[snap.index] || queue[0];
+  const library = state.config?.libraries?.[slot];
+  if (song && library) prefetchSongLyrics(song, library);
+}
+
+function prefetchOtherSlots(exceptSlot) {
+  ['lib1', 'lib2', 'lib3'].forEach((slot) => {
+    if (slot === exceptSlot) return;
+    // 已命中持久化快照时无需再拉列表，仅预热首曲歌词；无快照才请求服务端最近内容
+    if (snapshotForSlot(slot)) prefetchSlotLyrics(slot);
+    else prefetchRecentSlot(slot);
+  });
+}
+
+/**
+ * 切换媒体库 / 首次初始化后，按槽位恢复最近一次播放的曲目或书籍。
+ * 只装载到队列供卡片显示，绝不自动播放。
+ * 内存快照存在时同步装载并立即返回；有声书再于后台刷新服务端最新进度。
+ */
+async function restoreRecentForSlot(slot) {
+  if (!api || !state.config || !state.config.apiBase) return false;
+  if ((state.config.activeLibrary || 'lib1') !== slot) return false;
+  const epoch = ++slotEpoch;
+
+  // 若后台预热仍在进行，先等它完成，避免切换瞬间重复请求
+  if (prefetching.has(slot)) {
+    await prefetching.get(slot).catch(() => {});
+    if (slotEpoch !== epoch) return false;
+  }
+
+  // 1) 内存快照：同步装载，卡片当场显示对应媒体库的歌曲/书籍
+  if (applyRecentSnapshot(slot)) {
+    emit();
+    const loaded = snapshotForSlot(slot);
+    if (loaded?.type === 'audiobookshelf') {
+      const itemId = loaded.itemId;
+      fetchAbsBookPayload(itemId, slotLibrary(slot))
+        .then((payload) => {
+          if (slotEpoch !== epoch) return;
+          if ((state.config?.activeLibrary || 'lib1') !== slot) return;
+          applyAbsPayload(payload, slot);
+          const refreshed = captureRecentSnapshot(slot);
+          if (refreshed) {
+            recentMemory[slot] = refreshed;
+            queuePersistRecent(slot, refreshed);
+          }
+          emit();
+        })
+        .catch(() => {});
+    }
+    return true;
+  }
+
+  // 2) 首次运行尚未预热持久化快照时补读一次
+  if (!recentLoaded) {
+    const all = await api.localCache.user.get(RECENT_KEY).catch(() => null);
+    if (all && typeof all === 'object') {
+      Object.entries(all).forEach(([key, value]) => {
+        if (!recentMemory[key] && value && typeof value === 'object') recentMemory[key] = value;
+      });
+    }
+    recentLoaded = true;
+    if (slotEpoch !== epoch) return false;
+    if (applyRecentSnapshot(slot)) {
+      emit();
+      return true;
+    }
+  }
+
+  const snap = snapshotForSlot(slot);
+  const library = slotLibrary(slot);
+
+  if (isAbsConfig(library) || slot === 'lib3') {
+    let itemId = snap?.itemId;
+    if (!itemId) {
+      const inProgress = await absGetItemsInProgress(api, library, 1).catch(() => []);
+      if (slotEpoch !== epoch) return false;
+      itemId = inProgress[0]?.id;
+    }
+    if (!itemId) return false;
+    const payload = await fetchAbsBookPayload(itemId, library).catch(() => null);
+    if (!payload || slotEpoch !== epoch) return false;
+    applyAbsPayload(payload, slot);
+    const snapshot = captureRecentSnapshot(slot);
+    if (snapshot) {
+      recentMemory[slot] = snapshot;
+      queuePersistRecent(slot, snapshot);
+    }
+    emit();
+    return true;
+  }
+
+  let queue = snap && queueMatchesLibrary(snap.queue, slot) ? snap.queue : [];
+  let index = Number.isInteger(snap?.index) && snap.index >= 0 && snap.index < queue.length
+    ? snap.index
+    : 0;
+  // 快照失效或无快照：取服务端最近一张专辑的歌曲兜底
+  if (queue.length === 0) {
+    const recent = await subsonicCall(api, library, 'getAlbumList2', {
+      type: 'recent',
+      size: 5,
+    }).catch(() => null);
+    const albums = asArray(recent?.albumList2?.album);
+    if (albums.length === 0 || slotEpoch !== epoch) return false;
+    const albumRes = await subsonicCall(api, library, 'getAlbum', { id: albums[0].id }).catch(() => null);
+    queue = asArray(albumRes?.album?.song);
+    index = 0;
+    if (queue.length === 0 || !queueMatchesLibrary(queue, slot) || slotEpoch !== epoch) return false;
+    state.source = {
+      type: 'album',
+      id: albumRes.album.id || albums[0].id,
+      name: albumRes.album.name || albums[0].name || '',
+      songs: queue,
+    };
+  } else {
+    state.source = snap?.source ? { ...snap.source, songs: queue } : null;
+  }
+  state.queue = queue;
+  state.index = index;
+  state.currentTime = 0;
+  state.duration = Number(queue[index]?.duration) || 0;
+  state.error = '';
+  currentSlot = slot;
+  const song = currentSong();
+  if (song) {
+    scheduleLyrics(song);
+    ensureSongCover(song);
+  }
+  const snapshot = captureRecentSnapshot(slot);
+  if (snapshot) {
+    recentMemory[slot] = snapshot;
+    queuePersistRecent(slot, snapshot);
+  }
+  emit();
+  return true;
 }
 
 function currentSong() {
@@ -290,6 +750,7 @@ function ensureAudio() {
   });
   audio.addEventListener('pause', () => {
     state.playing = false;
+    if (isAbs()) reportAbsProgress(true);
     emit();
   });
   audio.addEventListener('ended', () => {
@@ -331,20 +792,41 @@ function ensureAudio() {
   return audio;
 }
 
-/** 组件初始化时调用，注入平台 API 并恢复上次状态 */
-export async function initPlayer(platformApi) {
+/** 组件初始化时调用，注入平台 API 并恢复上次状态；并发调用复用同一初始化任务 */
+export function initPlayer(platformApi) {
   if (platformApi) api = platformApi;
-  if (initialized) {
-    if (!state.config) {
-      state.config = await loadConfig(api);
-      emit();
-    }
-    return;
-  }
-  initialized = true;
+  if (initPromise) return initPromise;
+  initPromise = initializePlayer().catch((error) => {
+    // 初始化失败时允许后续组件重试
+    initPromise = null;
+    throw error;
+  });
+  return initPromise;
+}
+
+async function initializePlayer() {
+  let saved = null;
+  let config = null;
+  let savedOffset = 0;
+  // 平台数据读取全部并行发出：缓存、各槽位快照、歌词偏移、配置一次往返完成
+  const configTask = loadConfig(api).catch(() => null);
   try {
     if (api && api.localCache) {
-      const saved = await api.localCache.user.get(CACHE_KEY);
+      const [savedCache, recent, offset, loadedConfig] = await Promise.all([
+        api.localCache.user.get(CACHE_KEY).catch(() => null),
+        api.localCache.user.get(RECENT_KEY).catch(() => null),
+        api.localCache.user.get(LYRIC_OFFSET_KEY).catch(() => 0),
+        configTask,
+      ]);
+      saved = savedCache;
+      config = loadedConfig;
+      savedOffset = offset;
+      if (recent && typeof recent === 'object') {
+        Object.entries(recent).forEach(([key, value]) => {
+          if (value && typeof value === 'object') recentMemory[key] = value;
+        });
+      }
+      recentLoaded = true;
       if (saved && typeof saved === 'object') {
         state.queue = Array.isArray(saved.queue) ? saved.queue : [];
         state.index = Number.isInteger(saved.index) ? saved.index : -1;
@@ -365,79 +847,209 @@ export async function initPlayer(platformApi) {
       if (saved && typeof saved === 'object') {
         state.timer = normalizeTimer(saved.timer);
       }
+    } else {
+      config = await configTask;
     }
   } catch (error) {
     console.warn('[zmusic] 恢复播放状态失败', error);
+    if (!config) config = await configTask;
   }
-  state.config = await loadConfig(api);
+  lyricOffset = Math.max(-2, Math.min(2, Number(savedOffset) || 0));
+  state.config = config;
   state.libraryType = isAbsConfig(state.config) ? 'audiobookshelf' : 'subsonic';
-  state.ready = true;
-  ensureMediaSession();
-  emit();
-  const song = currentSong();
-  if (song) {
-    scheduleLyrics(song);
-    ensureSongCover(song);
-    if (isAbs()) loadAbsBookmarks(song);
-  }
-}
-
-export async function refreshConfig() {
-  const previous = state.config;
-  state.config = await loadConfig(api);
-  state.libraryType = isAbsConfig(state.config) ? 'audiobookshelf' : 'subsonic';
-  const changed =
-    !previous ||
-    !state.config ||
-    previous.apiBase !== state.config.apiBase ||
-    previous.streamBase !== state.config.streamBase ||
-    previous.username !== state.config.username ||
-    previous.password !== state.config.password ||
-    previous.type !== state.config.type ||
-    previous.token !== state.config.token ||
-    previous.activeLibrary !== state.config.activeLibrary;
-  if (changed) {
-    clearUrlCache();
-    lyricsCache.clear();
-    lyricsCapability.bySongId = true;
-    lyricsCapability.legacy = true;
-    preloadedCovers.clear();
-    albumCoverCache.clear();
-    albumCoverPending.clear();
-    // 切换媒体库后旧队列的歌曲 ID 不再有效：停止播放并清空队列，避免串库错播
-    if (audio) {
-      try {
-        audio.pause();
-        audio.removeAttribute('src');
-        audio.load();
-      } catch {
-        // 忽略重置失败
-      }
-    }
-    state.playing = false;
-    state.currentTime = 0;
-    state.duration = 0;
+  state.configRevision += 1;
+  const activeSlot = state.config?.activeLibrary || 'lib1';
+  // 旧缓存队列必须属于当前槽位且连接指纹一致，否则视为串库缓存丢弃
+  const savedSlot = saved && typeof saved.slot === 'string' ? saved.slot : '';
+  const savedFingerprint = saved && typeof saved.fingerprint === 'string' ? saved.fingerprint : '';
+  const queueValid =
+    state.queue.length > 0
+    && savedSlot === activeSlot
+    && Boolean(savedFingerprint)
+    && savedFingerprint === slotFingerprint(activeSlot)
+    && queueMatchesLibrary(state.queue, activeSlot);
+  if (queueValid) {
+    currentSlot = activeSlot;
+    if (state.index < 0 || state.index >= state.queue.length) state.index = 0;
+  } else {
     state.queue = [];
     state.index = -1;
     state.source = null;
     state.lyrics = emptyLyrics();
-    state.bookmarks = [];
-    state.error = '';
-    persist();
+    state.currentTime = 0;
+    state.duration = 0;
+    currentSlot = '';
   }
+  state.ready = true;
   ensureMediaSession();
   emit();
-  const song = currentSong();
-  if (song && changed) {
-    scheduleLyrics(song);
-    ensureSongCover(song);
-    if (isAbs()) loadAbsBookmarks(song);
+  if (queueValid) {
+    const song = currentSong();
+    if (song) {
+      scheduleLyrics(song);
+      ensureSongCover(song);
+      if (isAbs()) loadAbsBookmarks(song);
+    }
+    preloadNeighbors();
+  } else {
+    // 旧缓存队列与当前媒体库不匹配：按槽位恢复最近一次播放
+    restoreRecentForSlot(activeSlot);
   }
+  // 后台预热其他槽位的最近播放，切换媒体库时可直接命中内存
+  prefetchOtherSlots(activeSlot);
+}
+
+/** 槽位连接指纹：用于判断连接变更后旧快照是否失效（凭据只存哈希，不落明文） */
+function libraryFingerprint(library) {
+  if (!library || typeof library !== 'object') return '';
+  const secret = String(library.password || library.token || '');
+  return [
+    library.type || '',
+    library.apiBase || '',
+    library.streamBase || '',
+    library.username || '',
+    secret ? md5(secret) : '',
+  ].join('|');
+}
+
+/** 设置页保存后立即刷新：可传入刚保存的明文配置，省去一次异步读取，卡片即时同步 */
+export async function refreshConfig(savedConfig = null) {
+  const previous = state.config;
+  const nextConfig = savedConfig ? normalizeConfig(savedConfig) : await loadConfig(api);
+  const oldSlot = previous?.activeLibrary || 'lib1';
+  const newSlot = nextConfig?.activeLibrary || 'lib1';
+  const changed =
+    !previous ||
+    !nextConfig ||
+    previous.apiBase !== nextConfig.apiBase ||
+    previous.streamBase !== nextConfig.streamBase ||
+    previous.username !== nextConfig.username ||
+    previous.password !== nextConfig.password ||
+    previous.type !== nextConfig.type ||
+    previous.token !== nextConfig.token ||
+    previous.activeLibrary !== nextConfig.activeLibrary;
+
+  if (!changed) {
+    state.config = nextConfig;
+    state.libraryType = isAbsConfig(nextConfig) ? 'audiobookshelf' : 'subsonic';
+    state.configRevision += 1;
+    ensureMediaSession();
+    emit();
+    return state.config;
+  }
+
+  // 1) 在替换配置前同步捕获旧槽位快照（只捕获确实属于旧槽位的队列，避免串库写入）
+  const previousSnapshot = previous && currentSlot === oldSlot ? captureRecentSnapshot(oldSlot) : null;
+
+  // 2) 连接信息发生变化的槽位：旧快照已失效，直接丢弃
+  const oldSlotConnectionSame = !previous?.libraries || !nextConfig?.libraries
+    || libraryFingerprint(previous.libraries[oldSlot]) === libraryFingerprint(nextConfig.libraries[oldSlot]);
+  if (previous?.libraries && nextConfig?.libraries) {
+    ['lib1', 'lib2', 'lib3'].forEach((slot) => {
+      if (libraryFingerprint(previous.libraries[slot]) !== libraryFingerprint(nextConfig.libraries[slot])) {
+        delete recentMemory[slot];
+        clearLyricsForConfig(previous.libraries[slot]);
+      }
+    });
+  }
+
+  // 3) 应用新配置并清理旧的请求/缓存
+  state.config = nextConfig;
+  state.libraryType = isAbsConfig(nextConfig) ? 'audiobookshelf' : 'subsonic';
+  state.configRevision += 1;
+  slotEpoch += 1;
+  lyricsToken += 1;
+  // 旧连接的预热任务仍在途时不再阻塞新配置的预热
+  prefetching.clear();
+  clearUrlCache();
+  // 歌词缓存按「类型|地址|歌曲ID」隔离，未变更连接的其他槽位预热结果无需清空
+  lyricsCapability.bySongId = true;
+  lyricsCapability.legacy = true;
+  preloadedCovers.clear();
+  albumCoverCache.clear();
+  albumCoverPending.clear();
+  // 切换媒体库后旧队列的歌曲 ID 不再有效：停止播放并清空队列，避免串库错播
+  if (audio) {
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // 忽略重置失败
+    }
+  }
+
+  // 4) 旧槽位快照写入内存并异步落盘，不阻塞新槽位卡片的刷新
+  if (previousSnapshot && oldSlotConnectionSame) {
+    recentMemory[oldSlot] = previousSnapshot;
+    queuePersistRecent(oldSlot, previousSnapshot);
+  }
+
+  // 5) 重置播放状态
+  state.playing = false;
+  state.currentTime = 0;
+  state.duration = 0;
+  state.queue = [];
+  state.index = -1;
+  state.source = null;
+  state.lyrics = emptyLyrics();
+  state.bookmarks = [];
+  state.error = '';
+  currentSlot = '';
+
+  // 6) 同步装载新槽位最近播放：一次 emit 即可让卡片显示对应媒体库的歌曲/书籍，无空窗
+  const applied = applyRecentSnapshot(newSlot);
+  ensureMediaSession();
+  emit();
+  if (applied) {
+    // 有声书：先用内存快照秒显，再后台刷新服务端最新进度与章节
+    if (recentMemory[newSlot]?.type === 'audiobookshelf') {
+      const epoch = slotEpoch;
+      const itemId = recentMemory[newSlot].itemId;
+      fetchAbsBookPayload(itemId, slotLibrary(newSlot))
+        .then((payload) => {
+          if (slotEpoch !== epoch) return;
+          if ((state.config?.activeLibrary || 'lib1') !== newSlot) return;
+          applyAbsPayload(payload, newSlot);
+          const refreshed = captureRecentSnapshot(newSlot);
+          if (refreshed) {
+            recentMemory[newSlot] = refreshed;
+            queuePersistRecent(newSlot, refreshed);
+          }
+          emit();
+        })
+        .catch(() => {});
+    }
+  } else {
+    // 该槽位首次使用、尚无快照：异步取服务端最近内容兜底
+    restoreRecentForSlot(newSlot);
+  }
+  // 后台预热其余槽位，下一次切换可即时命中内存
+  prefetchOtherSlots(newSlot);
   return state.config;
 }
 
 export function getState() {
   return { ...state };
+}
+
+/** 实时播放时钟：直接读取 audio.currentTime，与 UI 的 0.25s 节流 emit 解耦 */
+export function getCurrentTime() {
+  return audio && Number.isFinite(audio.currentTime) ? audio.currentTime : (state.currentTime || 0);
+}
+
+/** 歌词微调偏移（秒，正值提前、负值延后），供源歌词本身不准时兜底 */
+export function getLyricOffset() {
+  return lyricOffset;
+}
+
+export async function setLyricOffset(seconds) {
+  lyricOffset = Math.max(-2, Math.min(2, Number(seconds) || 0));
+  if (api?.localCache) {
+    await api.localCache.user.set(LYRIC_OFFSET_KEY, lyricOffset).catch(() => {});
+  }
+  emit();
+  return lyricOffset;
 }
 
 export function subscribe(listener) {
@@ -453,6 +1065,9 @@ let pendingStartAt = 0;
 /** 用新的歌曲列表开始播放；meta 用于记录来源（专辑/歌单/书籍），供卡片展开章节清单使用 */
 export function playQueue(songs, index = 0, meta = null, startAt = 0) {
   if (!Array.isArray(songs) || songs.length === 0) return;
+  // 切书/切歌前先把当前章节累计进度同步回 ABS
+  if (isAbs()) reportAbsProgress(true);
+  currentSlot = state.config?.activeLibrary || (isAbs() ? 'lib3' : 'lib1');
   state.queue = songs.slice();
   state.index = Math.max(0, Math.min(index, songs.length - 1));
   pendingStartAt = Math.max(0, Number(startAt) || 0);
@@ -656,6 +1271,7 @@ export function restart() {
 export function goTo(direction, fromEnded = false) {
   const len = state.queue.length;
   if (len === 0) return;
+  if (isAbs()) reportAbsProgress(true);
 
   if (state.mode === 'shuffle' && direction > 0) {
     let next = state.index;
@@ -696,6 +1312,8 @@ export function seek(seconds) {
   element.currentTime = Math.max(0, Math.min(seconds, element.duration));
   state.currentTime = element.currentTime;
   lastEmitTime = element.currentTime;
+  // 拖动进度后立即刷新浏览器媒体控制中心的进度
+  mediaSessionState.lastPositionSync = 0;
   if (isAbs()) reportAbsProgress(true);
   emit();
 }
@@ -721,6 +1339,7 @@ export function skipSeconds(delta) {
     element.currentTime = local;
     state.currentTime = local;
     lastEmitTime = local;
+    mediaSessionState.lastPositionSync = 0;
     reportAbsProgress(true);
     emit();
     return;
@@ -732,6 +1351,7 @@ export function skipSeconds(delta) {
   if (index < 0) index = absolute <= 0 ? 0 : list.length - 1;
   const target = list[index];
   const offset = Math.max(0, Math.min(absolute - target.abs.startOffset, target.duration || 0));
+  reportAbsProgress(true);
   withFadeOut(() => {
     state.index = index;
     pendingStartAt = offset;
@@ -767,9 +1387,24 @@ export async function loadAbsBook(itemId, options = {}) {
     }
   }
   index = Math.max(0, Math.min(index, songs.length - 1));
+  // 队列归属当前有声书槽位
+  const slot = state.config?.activeLibrary || 'lib3';
+  currentSlot = slot;
   if (options.autoplay !== false) {
     playQueue(songs, index, { type: 'book', id: itemId, name: meta.title }, startAt);
+  } else {
+    // 仅装载不播放：卡片显示书名、章节清单与服务端进度所在章节
+    state.queue = songs;
+    state.index = index;
+    state.source = { type: 'book', id: itemId, name: meta.title, songs };
+    state.currentTime = startAt;
+    state.duration = Number(songs[index]?.duration) || 0;
+    state.error = '';
+    scheduleLyrics(songs[index]);
+    persist();
   }
+  // 同步刷新该槽位内存快照：同一会话内切走再切回可立即显示章节
+  recentMemory[slot] = captureRecentSnapshot(slot);
   return { item, meta, songs, index, startAt };
 }
 
@@ -804,7 +1439,13 @@ function fadeVolume(target, duration) {
         resolve(true);
         return;
       }
-      setTimeout(step, 16);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(step);
+      } else if (api?.timer?.setTimeout) {
+        api.timer.setTimeout(step, 16);
+      } else {
+        resolve(false);
+      }
     };
     step();
   });
@@ -991,7 +1632,7 @@ export function currentCoverCandidates(size = 300) {
 /* 封面预加载                                                          */
 /* ------------------------------------------------------------------ */
 
-function preloadCover(song, size = 200) {
+function preloadCover(song, size = 512) {
   if (!song || !state.config || !song.coverArt) return;
   const url = isAbs() ? song.coverArt : getCoverUrl(state.config, song.coverArt, size);
   if (!url || preloadedCovers.has(url)) return;
@@ -999,6 +1640,8 @@ function preloadCover(song, size = 200) {
   if (preloadedCovers.size > 80) preloadedCovers.clear();
   const img = new Image();
   img.decoding = 'async';
+  // 相邻歌曲封面让位于当前卡片封面，避免抢占首屏带宽
+  if ('fetchPriority' in img) img.fetchPriority = 'low';
   img.src = url;
 }
 
@@ -1007,51 +1650,155 @@ function preloadNeighbors() {
   if (len <= 1) return;
   let nextIndex = state.index + 1;
   if (nextIndex >= len) nextIndex = state.mode === 'loop' ? 0 : -1;
-  if (nextIndex >= 0) preloadCover(state.queue[nextIndex], 200);
-  if (state.index - 1 >= 0) preloadCover(state.queue[state.index - 1], 200);
+  if (nextIndex >= 0) preloadCover(state.queue[nextIndex], 512);
+  if (state.index - 1 >= 0) preloadCover(state.queue[state.index - 1], 512);
 }
 
 /* ------------------------------------------------------------------ */
 /* 歌词                                                                */
 /* ------------------------------------------------------------------ */
 
+/** 歌词缓存键：带上连接地址与类型，避免不同媒体库中相同歌曲 ID 互相污染 */
+function lyricsCacheKey(song, config = state.config) {
+  return `${config?.type || ''}|${config?.apiBase || ''}|${song?.id || ''}`;
+}
+
 function emptyLyrics() {
   return { songId: '', status: 'idle', lines: [], synced: false, error: '' };
 }
+
+const LYRICS_TIMEOUT_MS = 2500;
 
 function isUnsupportedError(error) {
   if (error && error.subsonicCode === 0) return true;
   return /unknown method|not supported|not found|不支持|404/i.test(String(error?.message || ''));
 }
 
-async function requestLyrics(song) {
-  const config = state.config;
+/**
+ * 给异步请求加超时保护：优先使用平台定时器（合规 API），
+ * 缺失时退化为 rAF 计时；超时返回 fallback，保证「加载中」一定会结束。
+ */
+function withTimeout(promise, ms, fallback = null) {
+  const timerApi = api?.timer;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timerId = 0;
+    let rafId = 0;
+    const startedAt = Date.now();
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timerId && timerApi?.clearTimeout) timerApi.clearTimeout(timerId);
+      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      resolve(value);
+    };
+    if (timerApi?.setTimeout) {
+      timerId = timerApi.setTimeout(() => finish(fallback), ms);
+    } else if (typeof requestAnimationFrame === 'function') {
+      const tick = () => {
+        if (settled) return;
+        if (Date.now() - startedAt >= ms) {
+          finish(fallback);
+          return;
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    }
+    Promise.resolve(promise).then(finish, () => finish(fallback));
+  });
+}
+
+async function requestStructuredLyrics(song, config = state.config) {
+  try {
+    const response = await subsonicCall(api, config, 'getLyricsBySongId', { id: song.id });
+    const parsed = parseStructuredLyrics(response);
+    return parsed ? { status: 'ready', ...normalizeLyricsLines(parsed, song.duration) } : null;
+  } catch (error) {
+    if (isUnsupportedError(error)) lyricsCapability.bySongId = false;
+    return null;
+  }
+}
+
+async function requestLegacyLyrics(song, config = state.config) {
+  try {
+    const response = await subsonicCall(api, config, 'getLyrics', {
+      artist: song.artist || '',
+      title: song.title || '',
+    });
+    const parsed = parseLegacyLyrics(response);
+    return parsed ? { status: 'ready', ...normalizeLyricsLines(parsed, song.duration) } : null;
+  } catch (error) {
+    if (isUnsupportedError(error)) lyricsCapability.legacy = false;
+    return null;
+  }
+}
+
+async function requestLyrics(song, config = state.config) {
   if (!api || !config || !config.apiBase) return { status: 'empty', lines: [], synced: false };
-
-  if (lyricsCapability.bySongId) {
-    try {
-      const response = await subsonicCall(api, config, 'getLyricsBySongId', { id: song.id });
-      const parsed = parseStructuredLyrics(response);
-      if (parsed) return { status: 'ready', ...parsed };
-    } catch (error) {
-      if (isUnsupportedError(error)) lyricsCapability.bySongId = false;
-    }
-  }
-
-  if (lyricsCapability.legacy) {
-    try {
-      const response = await subsonicCall(api, config, 'getLyrics', {
-        artist: song.artist || '',
-        title: song.title || '',
-      });
-      const parsed = parseLegacyLyrics(response);
-      if (parsed) return { status: 'ready', ...parsed };
-    } catch (error) {
-      if (isUnsupportedError(error)) lyricsCapability.legacy = false;
-    }
-  }
-
+  // 结构歌词与经典歌词并行请求，并统一加 2.5 秒超时：
+  // 任一接口先返回即可展示；全部失败或超时则落到「暂无歌词」，不会长期停在加载中。
+  const [structured, legacy] = await Promise.all([
+    lyricsCapability.bySongId
+      ? withTimeout(requestStructuredLyrics(song, config), LYRICS_TIMEOUT_MS, null)
+      : Promise.resolve(null),
+    lyricsCapability.legacy
+      ? withTimeout(requestLegacyLyrics(song, config), LYRICS_TIMEOUT_MS, null)
+      : Promise.resolve(null),
+  ]);
+  if (structured && structured.lines?.length) return structured;
+  if (legacy && legacy.lines?.length) return legacy;
   return { status: 'empty', lines: [], synced: false };
+}
+
+function cacheLyricsResult(cacheKey, result) {
+  if (!result || result.status !== 'ready' || !result.lines?.length) return;
+  if (lyricsCache.size >= LYRICS_CACHE_MAX) {
+    const first = lyricsCache.keys().next().value;
+    lyricsCache.delete(first);
+  }
+  lyricsCache.set(cacheKey, result);
+}
+
+/** 仅清理连接信息发生变化的媒体库对应歌词缓存，其他槽位的预热结果保留 */
+function clearLyricsForConfig(config) {
+  if (!config) return;
+  const prefix = `${config.type || ''}|${config.apiBase || ''}|`;
+  Array.from(lyricsCache.keys()).forEach((key) => {
+    if (key.startsWith(prefix)) lyricsCache.delete(key);
+  });
+  Array.from(lyricsPending.keys()).forEach((key) => {
+    if (key.startsWith(prefix)) lyricsPending.delete(key);
+  });
+}
+
+/** 复用同一首歌的在途歌词请求，避免重复请求 */
+function ensureLyricsPending(cacheKey, song, config) {
+  let pending = lyricsPending.get(cacheKey);
+  if (!pending) {
+    const request = requestLyrics(song, config);
+    pending = request
+      .then((result) => {
+        cacheLyricsResult(cacheKey, result);
+        return result;
+      })
+      .finally(() => {
+        if (lyricsPending.get(cacheKey) === pending) lyricsPending.delete(cacheKey);
+      });
+    lyricsPending.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+/**
+ * 后台预热其他媒体库槽位首曲歌词：写入同一歌词缓存，
+ * 切换媒体库后卡片不再经历「歌词加载中…」等待。
+ */
+function prefetchSongLyrics(song, config) {
+  if (!api || !song || !config || !config.apiBase || song.abs) return;
+  const cacheKey = lyricsCacheKey(song, config);
+  if (lyricsCache.has(cacheKey) || lyricsPending.has(cacheKey)) return;
+  ensureLyricsPending(cacheKey, song, config).catch(() => {});
 }
 
 function scheduleLyrics(song) {
@@ -1067,7 +1814,9 @@ function scheduleLyrics(song) {
     emit();
     return;
   }
-  const cached = lyricsCache.get(song.id);
+  const config = state.config;
+  const cacheKey = lyricsCacheKey(song, config);
+  const cached = lyricsCache.get(cacheKey);
   if (cached) {
     state.lyrics = { songId: song.id, ...cached };
     emit();
@@ -1080,16 +1829,9 @@ function scheduleLyrics(song) {
     emit();
     return;
   }
-  requestLyrics(song)
+  ensureLyricsPending(cacheKey, song, config)
     .then((result) => {
-      if (result.status === 'ready' && result.lines.length > 0) {
-        if (lyricsCache.size >= LYRICS_CACHE_MAX) {
-          const first = lyricsCache.keys().next().value;
-          lyricsCache.delete(first);
-        }
-        lyricsCache.set(song.id, result);
-      }
-      if (lyricsToken !== token) return;
+      if (lyricsToken !== token || state.config !== config) return;
       state.lyrics = { songId: song.id, ...result };
       emit();
     })

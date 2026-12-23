@@ -6,13 +6,16 @@ import {
   absGetLibraries,
   absGetLibraryItems,
   absGetItemsInProgress,
+  absGetAllProgress,
   absGetSeries,
   absGetAllBookmarks,
   absGetItem,
+  absGetItemBasic,
   absGetBookmarks,
   absItemToAlbum,
   absItemToSongs,
   absBookMeta,
+  absNormalizeProgress,
 } from '../lib/audiobookshelf.js';
 import {
   modeButtonInner,
@@ -35,7 +38,7 @@ const TABS = [
   { key: 'search', label: 'MAIN_TAB_SEARCH' },
 ];
 
-/** 有声书媒体库的乐库标签：继续收听 / 全部书籍 / 搜索 */
+/** 有声书媒体库的乐库标签：继续收听 / 有声书库 / 系列 / 收藏 / 搜索 */
 const ABS_TABS = [
   { key: 'newest', label: 'ABS_TAB_CONTINUE' },
   { key: 'albums', label: 'ABS_TAB_BOOKS' },
@@ -69,6 +72,7 @@ export class MainPage extends SunPanelPageElement {
     playlists: { type: Array, attribute: false },
     songs: { type: Array, attribute: false },
     detail: { type: Object, attribute: false },
+    seriesGroups: { type: Array, attribute: false },
     searchResult: { type: Object, attribute: false },
     query: { type: String, attribute: false },
     loading: { type: Boolean, attribute: false },
@@ -102,6 +106,12 @@ export class MainPage extends SunPanelPageElement {
     this._unsubscribe = null;
     this._randomPending = false;
     this._absBooks = [];
+    this._absProgress = new Map();
+    this._absLibCache = null;
+    this._absLibRevision = -1;
+    this._absLibPromise = null;
+    this.seriesGroups = [];
+    this.expandedSeries = new Set();
   }
 
   get _isAbs() {
@@ -179,54 +189,172 @@ export class MainPage extends SunPanelPageElement {
     }
   }
 
-  /** 有声书乐库：继续收听 / 全部书籍 / 本地搜索 */
+  /** 用 /api/me/progress 的真实进度映射书籍卡片 */
+  _absAlbum(item) {
+    return absItemToAlbum(this._config(), item, this._absProgress.get(item.id));
+  }
+
+  _setAbsProgress(list) {
+    this._absProgress = new Map(
+      asArray(list)
+        .map((p) => [p.libraryItemId, absNormalizeProgress(p)])
+        .filter(([, p]) => Boolean(p)),
+    );
+  }
+
+  /** 媒体库列表在配置不变时复用（同一会话内切标签不重复请求） */
+  _absLibraries(config) {
+    const revision = this.playback.configRevision;
+    if (this._absLibCache && this._absLibRevision === revision) {
+      return Promise.resolve(this._absLibCache);
+    }
+    if (this._absLibPromise && this._absLibRevision === revision) return this._absLibPromise;
+    this._absLibRevision = revision;
+    const task = absGetLibraries(this.spCtx.api, config)
+      .then((libraries) => {
+        this._absLibCache = libraries;
+        return libraries;
+      });
+    this._absLibPromise = task;
+    task.then(
+      () => {
+        if (this._absLibPromise === task) this._absLibPromise = null;
+      },
+      () => {
+        if (this._absLibPromise === task) this._absLibPromise = null;
+      },
+    );
+    return task;
+  }
+
+  /** 有声书乐库：继续收听 / 有声书库 / 系列 / 收藏 / 本地搜索 */
   async _loadAbsTab(tab) {
     const config = this._config();
     const api = this.spCtx.api;
+    this.seriesGroups = [];
+    if (tab === 'search' && this._absBooks.length === 0) {
+      await this._loadAbsTab('albums');
+      await this._search();
+      return;
+    }
+    // items-in-progress 不含 progress，真实进度统一从 /api/me/progress 获取；
+    // 与当前标签的主请求并行发出，把两次串行往返压缩为一次。
+    const progressTask = absGetAllProgress(api, config).catch(() => []);
+
     if (tab === 'newest') {
-      const items = await absGetItemsInProgress(api, config, 40);
-      this.albums = items.map((item) => absItemToAlbum(config, item));
+      const [progressList, items] = await Promise.all([
+        progressTask,
+        absGetItemsInProgress(api, config, 40),
+      ]);
+      this._setAbsProgress(progressList);
+      items.sort((a, b) =>
+        (this._absProgress.get(b.id)?.lastUpdate || Number(b.progressLastUpdate) || 0)
+        - (this._absProgress.get(a.id)?.lastUpdate || Number(a.progressLastUpdate) || 0));
+      this._absBooks = [];
+      this.albums = items.map((item) => this._absAlbum(item));
     } else if (tab === 'albums') {
-      const libraries = await absGetLibraries(api, config);
+      const [progressList, libraries] = await Promise.all([progressTask, this._absLibraries(config)]);
+      this._setAbsProgress(progressList);
       const bookLibs = libraries.filter((lib) => lib.mediaType === 'book');
-      const items = [];
-      for (const lib of bookLibs) {
-        const { results } = await absGetLibraryItems(api, config, lib.id, {
+      const pages = await Promise.all(bookLibs.map((lib) =>
+        absGetLibraryItems(api, config, lib.id, {
           limit: 500,
           sort: 'media.metadata.title',
-        });
-        items.push(...results);
-      }
+        })));
+      const items = pages.flatMap((page) => (Array.isArray(page?.results) ? page.results : []));
       this._absBooks = items;
-      this.albums = items.map((item) => absItemToAlbum(config, item));
+      this.albums = items.map((item) => this._absAlbum(item));
     } else if (tab === 'series') {
-      // 系列书籍：ABS 的 series，展开每个系列下的 libraryItem 并按书籍去重，副标题带系列名
-      const libraries = await absGetLibraries(api, config);
+      // 保留 ABS 的 series 层级：一个系列折叠为一组，展开后显示该系列下的书籍明细
+      const [progressList, libraries] = await Promise.all([progressTask, this._absLibraries(config)]);
+      this._setAbsProgress(progressList);
       const bookLibs = libraries.filter((lib) => lib.mediaType === 'book');
-      const found = new Map();
-      for (const lib of bookLibs) {
-        const series = await absGetSeries(api, config, lib.id, 100);
+      const seriesPages = await Promise.all(bookLibs.map((lib) =>
+        absGetSeries(api, config, lib.id, 100).catch(() => [])));
+      const groups = [];
+      const seen = new Set();
+      seriesPages.forEach((series, index) => {
+        const lib = bookLibs[index];
         series.forEach((group) => {
-          (Array.isArray(group.books) ? group.books : []).forEach((item) => {
-            if (item?.id && !found.has(item.id)) found.set(item.id, { ...item, _series: group.name || '' });
+          const key = group.id || `${lib.id}:${group.name || ''}`;
+          const books = (Array.isArray(group.books) ? group.books : [])
+            .filter((item) => item?.id && !seen.has(item.id))
+            .map((item) => {
+              seen.add(item.id);
+              return item;
+            })
+            .sort((a, b) => {
+              const sa = Number(a.media?.metadata?.sequence);
+              const sb = Number(b.media?.metadata?.sequence);
+              if (Number.isFinite(sa) && Number.isFinite(sb) && sa !== sb) return sa - sb;
+              return String(a.media?.metadata?.title || '')
+                .localeCompare(String(b.media?.metadata?.title || ''), 'zh');
+            });
+          if (books.length === 0) return;
+          groups.push({
+            id: key,
+            name: group.name || this.t('ABS_TAB_SERIES'),
+            coverArt: this._absAlbum(books[0]).coverArt,
+            books,
+            expanded: this.expandedSeries.has(key),
           });
         });
-      }
-      this._absBooks = [...found.values()];
-      this.albums = this._absBooks.map((item) => {
-        const album = absItemToAlbum(config, item);
-        return { ...album, subtitle: item._series ? `${item._series} · ${album.subtitle}` : album.subtitle };
       });
+      this.seriesGroups = groups;
+      this._absBooks = groups.flatMap((g) => g.books);
     } else if (tab === 'favorites') {
       // 收藏：书签按书籍去重后拉详情（书签即有声书的「收藏」）
-      const bookmarks = await absGetAllBookmarks(api, config);
+      const [progressList, bookmarks] = await Promise.all([
+        progressTask,
+        absGetAllBookmarks(api, config),
+      ]);
+      this._setAbsProgress(progressList);
       const ids = [...new Set(bookmarks.map((b) => b.libraryItemId).filter(Boolean))];
-      const items = await Promise.all(ids.map((id) => absGetItem(api, config, id).catch(() => null)));
+      // 收藏列表只需卡片元数据，使用不带 expanded 的基础接口，避免拉取整本书的章节/音轨
+      const items = await Promise.all(ids.map((id) => absGetItemBasic(api, config, id).catch(() => null)));
       this._absBooks = items.filter(Boolean);
-      this.albums = this._absBooks.map((item) => absItemToAlbum(config, item));
+      this.albums = this._absBooks.map((item) => this._absAlbum(item));
     } else if (tab === 'search') {
+      this._setAbsProgress(await progressTask);
       await this._search();
     }
+  }
+
+  _toggleSeries(id) {
+    if (this.expandedSeries.has(id)) this.expandedSeries.delete(id);
+    else this.expandedSeries.add(id);
+    this.seriesGroups = this.seriesGroups.map((group) =>
+      (group.id === id ? { ...group, expanded: this.expandedSeries.has(id) } : group));
+    this.requestUpdate();
+  }
+
+  _seriesGroups() {
+    if (!this.seriesGroups.length) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+    return html`
+      <div class="series-groups">
+        ${this.seriesGroups.map(
+    (group) => html`
+            <div class="series-group ${group.expanded ? 'open' : ''}">
+              <button class="series-head" @click=${() => this._toggleSeries(group.id)}>
+                <div class="series-cover">
+                  ${group.coverArt
+    ? html`<img src=${group.coverArt} alt="" loading="lazy" />`
+    : html`<div class="no-cover">♫</div>`}
+                </div>
+                <div class="series-info">
+                  <div class="series-name" title=${group.name}>${group.name}</div>
+                  <div class="album-meta">${group.books.length} ${this.t('ABS_BOOK_UNIT')}</div>
+                </div>
+                <span class="series-arrow" aria-hidden="true">${group.expanded ? '▾' : '▸'}</span>
+              </button>
+              ${group.expanded
+    ? html`<div class="series-books">${this._albumGrid(group.books.map((item) => this._absAlbum(item)))}</div>`
+    : nothing}
+            </div>
+          `,
+  )}
+      </div>
+    `;
   }
 
   async _search() {
@@ -244,7 +372,7 @@ export class MainPage extends SunPanelPageElement {
       });
       this.searchResult = {
         songs: [],
-        albums: books.map((item) => absItemToAlbum(this._config(), item)),
+        albums: books.map((item) => this._absAlbum(item)),
         artists: [],
       };
       return;
@@ -399,6 +527,23 @@ export class MainPage extends SunPanelPageElement {
     });
   }
 
+  /** 有声书真实收听进度：百分比 + 剩余时长，来自 /api/me/progress */
+  _bookProgress(album) {
+    const p = album?.progress;
+    if (!p || p.percent <= 0) return nothing;
+    const pct = Math.min(100, Math.round(p.percent));
+    const remainMin = Math.ceil(Math.max(0, (p.duration || 0) - (p.currentTime || 0)) / 60);
+    const label = p.isFinished || pct >= 99
+      ? this.t('ABS_PROGRESS_FINISHED')
+      : `${this.t('ABS_PROGRESS_LISTENED')} ${pct}% · ${this.t('ABS_PROGRESS_LEFT')} ${remainMin} ${this.t('TIMER_MINUTE_UNIT')}`;
+    return html`
+      <div class="book-progress" title=${label}>
+        <div class="book-progress-bar"><span style=${`width:${pct}%`}></span></div>
+        <div class="book-progress-label">${label}</div>
+      </div>
+    `;
+  }
+
   _albumGrid(albums) {
     if (!albums || albums.length === 0) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
     return html`
@@ -420,6 +565,7 @@ export class MainPage extends SunPanelPageElement {
       : ''}`
     : `${album.artist || '-'}${album.year ? ` · ${album.year}` : ''}`}
               </div>
+              ${this._isAbs ? this._bookProgress(album) : nothing}
             </button>
           `;
   })}
@@ -517,6 +663,7 @@ export class MainPage extends SunPanelPageElement {
       `;
     }
 
+    if (this._isAbs && this.tab === 'series') return this._seriesGroups();
     if (['newest', 'albums', 'series', 'favorites'].includes(this.tab)) return this._albumGrid(this.albums);
     if (this.tab === 'artists') return this._artistGrid(this.artists);
     if (this.tab === 'playlists') {
@@ -903,14 +1050,21 @@ export class MainPage extends SunPanelPageElement {
             display: flex;
             gap: 6px;
             flex: 1;
-            flex-wrap: wrap;
+            min-width: 0;
+            flex-wrap: nowrap;
+            overflow-x: auto;
+            scrollbar-width: none;
+          }
+          .tabs::-webkit-scrollbar {
+            display: none;
           }
           .tab {
+            flex: 0 0 auto;
             border: none;
             background: transparent;
             color: var(--muted);
             border-radius: 16px;
-            padding: 6px 12px;
+            padding: 6px 10px;
             font-size: 13px;
             cursor: pointer;
             white-space: nowrap;
@@ -1035,6 +1189,90 @@ export class MainPage extends SunPanelPageElement {
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
+          }
+          /* 有声书真实收听进度条（来自 /api/me/progress） */
+          .book-progress {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            margin-top: 1px;
+          }
+          .book-progress-bar {
+            height: 4px;
+            border-radius: 2px;
+            overflow: hidden;
+            background: var(--line);
+          }
+          .book-progress-bar span {
+            display: block;
+            height: 100%;
+            border-radius: 2px;
+            background: linear-gradient(90deg, #60a5fa, #818cf8);
+          }
+          .book-progress-label {
+            font-size: 10px;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            font-variant-numeric: tabular-nums;
+          }
+          /* 系列书籍：按系列折叠成组，展开后显示明细 */
+          .series-groups {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+          }
+          .series-group {
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            background: var(--panel);
+            padding: 8px 10px;
+          }
+          .series-head {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            border: none;
+            background: transparent;
+            padding: 0;
+            text-align: left;
+          }
+          .series-cover {
+            width: 44px;
+            height: 44px;
+            border-radius: 6px;
+            overflow: hidden;
+            flex-shrink: 0;
+            background: linear-gradient(135deg, #dbeafe, #ede9fe);
+          }
+          .series-cover img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+          }
+          .series-info {
+            flex: 1;
+            min-width: 0;
+          }
+          .series-name {
+            font-size: 14px;
+            font-weight: 700;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .series-arrow {
+            font-size: 16px;
+            color: var(--muted);
+            flex-shrink: 0;
+          }
+          .series-books {
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid var(--line);
           }
           .artist-avatar {
             width: 100%;

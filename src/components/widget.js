@@ -1,6 +1,5 @@
 import { SunPanelWidgetElement } from '@sun-panel/micro-app';
 import { html, css, nothing } from 'lit';
-import { repeat } from 'lit/directives/repeat.js';
 import * as player from '../lib/player.js';
 import { formatDuration } from '../lib/subsonic.js';
 import { absGenericCover } from '../lib/audiobookshelf.js';
@@ -17,7 +16,7 @@ import {
   MODE_LABEL_KEY,
 } from '../lib/playback-ui.js';
 import { APP_ICON } from '../lib/icon-data.js';
-import { BRAND_ICONS, LIBRARY_PRESETS } from '../lib/brand-icons.js';
+import { BRAND_ICONS, SLOT_BRAND } from '../lib/brand-icons.js';
 
 const LYRICS_SIZES = new Set(['2x4', '4x4', '1xfull']);
 
@@ -61,13 +60,78 @@ function solidColorWithOpacity(hex, opacity) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-/** 估算一句歌词的演唱时长（秒）：按汉字数与英文词数估算，避免间奏把填色拖慢 */
-function estimateSingSeconds(chars, text) {
-  const cjk = (String(text || '').match(/[\u3400-\u9fff\u3040-\u30ff]/g) || []).length;
-  const latinWords = (String(text || '').match(/[A-Za-z0-9']+/g) || []).length;
-  const others = Math.max(0, chars.length - cjk - latinWords);
-  const raw = cjk * 0.26 + latinWords * 0.34 + others * 0.06 + 0.35;
-  return Math.max(1.0, Math.min(9.0, raw));
+/** 解析 #rrggbb */
+function hexToRgb(hex) {
+  const value = /^#[0-9a-fA-F]{6}$/.test(hex || '') ? hex : '#101827';
+  return [
+    parseInt(value.slice(1, 3), 16),
+    parseInt(value.slice(3, 5), 16),
+    parseInt(value.slice(5, 7), 16),
+  ];
+}
+
+/** WCAG 相对亮度（0 黑 ~ 1 白） */
+function relativeLuminance(rgb) {
+  const channels = rgb.map((value) => {
+    const c = value / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+/**
+ * 按卡片实际底色计算歌词文字变量：
+ * 浅色卡片（纯色浅底 / 浅色玻璃）使用深色文字，深色卡片使用浅色文字；
+ * 未渲染歌词、已播歌词、加载提示与滚动带都跟随，避免固定白色在浅底上看不清。
+ */
+function lyricThemeVars(display, darkMode) {
+  const [sr, sg, sb] = hexToRgb(display.cardSolidColor);
+  const alpha = Math.min(100, Math.max(10, Number(display.cardSolidOpacity) || 100)) / 100;
+  const backdrop = darkMode ? [15, 20, 32] : [248, 250, 252];
+  const tone = display.cardTone;
+  // glass / system 使用 .glass 自身半透明深色叠加在页面底色上
+  const glassAlpha = tone === 'glass' ? 0.4 : 0.62;
+  let base;
+  if (tone === 'solid') {
+    base = [
+      sr * alpha + backdrop[0] * (1 - alpha),
+      sg * alpha + backdrop[1] * (1 - alpha),
+      sb * alpha + backdrop[2] * (1 - alpha),
+    ];
+  } else {
+    base = [
+      15 * glassAlpha + backdrop[0] * (1 - glassAlpha),
+      20 * glassAlpha + backdrop[1] * (1 - glassAlpha),
+      32 * glassAlpha + backdrop[2] * (1 - glassAlpha),
+    ];
+  }
+  const light = relativeLuminance(base) > 0.45;
+  if (light) {
+    return {
+      '--zm-lyric-idle': 'rgba(15, 23, 42, 0.66)',
+      '--zm-lyric-past': 'rgba(15, 23, 42, 0.42)',
+      '--zm-lyric-empty': 'rgba(15, 23, 42, 0.7)',
+      '--zm-lyric-char': 'rgba(15, 23, 42, 0.72)',
+      '--zm-lyric-shadow': '0 1px 0 rgba(255, 255, 255, 0.6)',
+      '--zm-lyric-grad': 'linear-gradient(90deg, #0891b2 0%, #4f46e5 46%, #c026d3 100%)',
+      '--zm-ticker-idle': 'rgba(15, 23, 42, 0.48)',
+      '--zm-ticker-active': 'rgba(15, 23, 42, 0.86)',
+      '--zm-ticker-dim': '0.72',
+      '--zm-ticker-shadow': 'none',
+    };
+  }
+  return {
+    '--zm-lyric-idle': 'rgba(255, 255, 255, 0.62)',
+    '--zm-lyric-past': 'rgba(255, 255, 255, 0.42)',
+    '--zm-lyric-empty': 'rgba(255, 255, 255, 0.72)',
+    '--zm-lyric-char': 'rgba(255, 255, 255, 0.74)',
+    '--zm-lyric-shadow': '0 1px 2px rgba(0, 0, 0, 0.45)',
+    '--zm-lyric-grad': 'linear-gradient(90deg, #67e8f9 0%, #818cf8 46%, #e879f9 100%)',
+    '--zm-ticker-idle': 'rgba(255, 255, 255, 0.36)',
+    '--zm-ticker-active': 'rgba(255, 255, 255, 0.78)',
+    '--zm-ticker-dim': '0.55',
+    '--zm-ticker-shadow': '0 1px 4px rgba(0, 0, 0, 0.55)',
+  };
 }
 
 export class Widget extends SunPanelWidgetElement {
@@ -116,12 +180,18 @@ export class Widget extends SunPanelWidgetElement {
     this.favToast = '';
     this._favPending = false;
     this._favToastTimer = 0;
+    this._configRevision = -1;
   }
 
   onInitialized() {
-    this._syncDisplay(this.spCtx?.widgetInfo?.config);
+    this._syncDisplay(this.spCtx?.widgetInfo?.config, this.playback?.config);
     this._unsubscribe = player.subscribe((snapshot) => {
       this.playback = snapshot;
+      // 设置页保存后立即同步外观与媒体库图标，不等平台 widgetInfo 广播
+      if (snapshot.configRevision !== this._configRevision) {
+        this._configRevision = snapshot.configRevision;
+        this._syncDisplay(snapshot.config || this.spCtx?.widgetInfo?.config);
+      }
     });
     player.initPlayer(this.spCtx?.api).catch((error) => {
       console.warn('[zmusic] 初始化播放器失败', error);
@@ -129,42 +199,72 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   onWidgetInfoChanged(newWidgetInfo) {
-    this._syncDisplay(newWidgetInfo?.config);
+    this._syncDisplay(newWidgetInfo?.config, this.playback?.config);
+    // 卡片与设置页若运行在不同实例中，通过平台广播的 widgetInfo 感知媒体库切换并立即装载
+    const nextSlot = newWidgetInfo?.config?.activeLibrary;
+    const current = player.getState();
+    if (nextSlot && current.ready && current.config && current.config.activeLibrary !== nextSlot) {
+      player.refreshConfig({ ...current.config, activeLibrary: nextSlot }).catch((error) => {
+        console.warn('[zmusic] 同步媒体库配置失败', error);
+      });
+    }
   }
 
-  _syncDisplay(config) {
-    if (!config) return;
-    const style = ['square', 'vinyl', 'disc'].includes(config.coverStyle)
-      ? config.coverStyle
+  _syncDisplay(config, fallbackConfig = null) {
+    // Sun-Panel 切换卡片尺寸时只带 widgetInfo.config 的空对象或旧值：
+    // 必须以已保存的全局配置为底，只覆盖平台明确提供的字段，避免外观被重置为默认。
+    const base = fallbackConfig && typeof fallbackConfig === 'object' ? fallbackConfig : null;
+    const override = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach((key) => {
+        if (config[key] !== undefined && config[key] !== null) override[key] = config[key];
+      });
+    }
+    if (!base && Object.keys(override).length === 0) return;
+    const source = base ? { ...base, ...override } : override;
+    const style = ['square', 'vinyl', 'disc'].includes(source.coverStyle)
+      ? source.coverStyle
       : 'square';
     this.display = {
-      showCover: config.showCover ?? true,
-      showControls: config.showControls ?? true,
-      autoOpen: config.autoOpen ?? false,
+      showCover: source.showCover ?? true,
+      showControls: source.showControls ?? true,
+      autoOpen: source.autoOpen ?? false,
       coverStyle: style,
-      showLyrics: config.showLyrics ?? true,
-      showFavorite: config.showFavorite ?? true,
-      cardTone: ['system', 'glass', 'solid'].includes(config.cardTone) ? config.cardTone : 'system',
-      cardRadius: ['system', 'small', 'medium', 'large'].includes(config.cardRadius) ? config.cardRadius : 'system',
-      controlsMode: ['hover', 'always'].includes(config.controlsMode) ? config.controlsMode : 'hover',
-      brandIcon: config.brandIcon || 'zmusic',
-      cardSolidColor: /^#[0-9a-fA-F]{6}$/.test(config.cardSolidColor || '') ? config.cardSolidColor : '#101827',
-      cardSolidOpacity: Math.min(100, Math.max(10, Number(config.cardSolidOpacity) || 100)),
-      activeLibrary: ['lib1', 'lib2', 'lib3'].includes(config.activeLibrary) ? config.activeLibrary : null,
+      showLyrics: source.showLyrics ?? true,
+      showFavorite: source.showFavorite ?? true,
+      cardTone: ['system', 'glass', 'solid'].includes(source.cardTone) ? source.cardTone : 'system',
+      cardRadius: ['system', 'small', 'medium', 'large'].includes(source.cardRadius) ? source.cardRadius : 'system',
+      controlsMode: ['hover', 'always'].includes(source.controlsMode) ? source.controlsMode : 'hover',
+      brandIcon: ['auto', 'zmusic', 'navidrome', 'audiobookshelf'].includes(source.brandIcon)
+        ? source.brandIcon
+        : 'auto',
+      cardSolidColor: /^#[0-9a-fA-F]{6}$/.test(source.cardSolidColor || '') ? source.cardSolidColor : '#101827',
+      cardSolidOpacity: Math.min(100, Math.max(10, Number(source.cardSolidOpacity) || 100)),
+      activeLibrary: ['lib1', 'lib2', 'lib3'].includes(source.activeLibrary) ? source.activeLibrary : null,
     };
   }
 
-  get _brandIcon() {
-    const choice = this.display.brandIcon;
-    return BRAND_ICONS[choice] || APP_ICON;
-  }
-
-  /** 纯黑胶碟片中心图标跟随当前启用的媒体库（配置页选择「使用此媒体库」后保存生效） */
-  get _libraryIcon() {
-    const slot = this.display.activeLibrary
+  /** 当前生效的媒体库槽位（优先卡片自身配置，回退全局配置） */
+  get _activeSlot() {
+    return this.display.activeLibrary
       || this.playback?.config?.activeLibrary
       || 'lib1';
-    return LIBRARY_PRESETS[slot]?.icon || this._brandIcon;
+  }
+
+  /** 实际显示的卡片品牌图标键：auto 时跟随设置页选中的媒体库，手动选择后固定 */
+  get _effectiveBrandKey() {
+    return this.display.brandIcon === 'auto'
+      ? (SLOT_BRAND[this._activeSlot] || 'zmusic')
+      : this.display.brandIcon;
+  }
+
+  get _brandIcon() {
+    return BRAND_ICONS[this._effectiveBrandKey] || APP_ICON;
+  }
+
+  /** 纯黑胶碟片中心图标：与右上角入口同源，默认跟随媒体库设置 */
+  get _libraryIcon() {
+    return this._brandIcon;
   }
 
   get _configured() {
@@ -260,11 +360,21 @@ export class Widget extends SunPanelWidgetElement {
 
   _showFavToast(text) {
     this.favToast = text;
-    if (this._favToastTimer) clearTimeout(this._favToastTimer);
-    this._favToastTimer = setTimeout(() => {
+    const timer = this.spCtx?.api?.timer;
+    if (!timer?.setTimeout) return;
+    if (this._favToastTimer) timer.clearTimeout?.(this._favToastTimer);
+    this._favToastTimer = timer.setTimeout(() => {
       this._favToastTimer = 0;
       this.favToast = '';
     }, 2200);
+  }
+
+  /** 封面加载成功：清掉上一次失败留下的隐藏状态，换歌后仍能正常显示封面 */
+  _onCoverLoad(event) {
+    const img = event.target;
+    if (img.style.display) img.style.display = '';
+    const next = img.nextElementSibling;
+    if (next) next.classList.remove('show');
   }
 
   _onCoverError(event) {
@@ -304,6 +414,8 @@ export class Widget extends SunPanelWidgetElement {
             src=${url}
             alt=""
             decoding="async"
+            fetchpriority="high"
+            @load=${this._onCoverLoad}
             @error=${this._onCoverError}
           />`
     : nothing}
@@ -312,11 +424,12 @@ export class Widget extends SunPanelWidgetElement {
     }
 
     if (style === 'disc') {
-      // 纯黑胶唱片：中心显示当前媒体库图标；圆形 PNG 直接内切铺满，不留外圈白边
-      const lib = this.display.activeLibrary || this.playback?.config?.activeLibrary || 'lib1';
+      // 纯黑胶唱片：中心显示当前媒体库图标（默认跟随设置，手动选择则固定）；
+      // 圆形 PNG 直接内切铺满，不留外圈白边
+      const lib = this._activeSlot;
       return html`<div class="artwork disc ${spin}">
         <div class="disc-center lib-${lib}">
-          <img class="disc-logo" src=${this._libraryIcon} alt="" />
+          <img class="disc-logo" src=${this._brandIcon} alt="" />
         </div>
       </div>`;
     }
@@ -327,7 +440,15 @@ export class Widget extends SunPanelWidgetElement {
       </div>`;
     }
     return html`<div class="artwork square">
-      <img class="cover" src=${url} alt="" decoding="async" @error=${this._onCoverError} />
+      <img
+        class="cover"
+        src=${url}
+        alt=""
+        decoding="async"
+        fetchpriority="high"
+        @load=${this._onCoverLoad}
+        @error=${this._onCoverError}
+      />
       <div class="cover-placeholder fallback">${MUSIC_ICON}</div>
     </div>`;
   }
@@ -336,7 +457,7 @@ export class Widget extends SunPanelWidgetElement {
 
   _openMainButton() {
     return html`<button
-      class="open-main brand-${this.display.brandIcon}"
+      class="open-main brand-${this._effectiveBrandKey}"
       title=${this.t('WIDGET_OPEN')}
       @click=${(event) => {
     event.stopPropagation();
@@ -347,9 +468,18 @@ export class Widget extends SunPanelWidgetElement {
     </button>`;
   }
 
-  _trackToggle() {
+  /** 歌单数据：优先来源列表，其次当前队列；单曲播放时也保证至少包含当前歌曲 */
+  _trackList() {
     const list = player.getTrackList();
-    if (!this._song || !list.songs || list.songs.length === 0) return nothing;
+    const songs = list.songs && list.songs.length
+      ? list.songs
+      : (this._song ? [this._song] : []);
+    return { title: list.title || '', type: list.type || '', songs };
+  }
+
+  _trackToggle() {
+    const list = this._trackList();
+    if (!list.songs.length) return nothing;
     const isSquare = this._artStyle === 'square';
     const title = this.tracklistOpen ? this._t('WIDGET_TRACKLIST_HIDE') : this._t('WIDGET_TRACKLIST_SHOW');
     if (isSquare) {
@@ -400,10 +530,8 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _trackPanel() {
-    // 2×1 竖版卡片空间太小，曲目清单展开也看不全，直接不提供该入口
-    if (this._size === '2x1') return nothing;
     if (!this.tracklistOpen) return nothing;
-    const list = player.getTrackList();
+    const list = this._trackList();
     const songs = list.songs || [];
     if (!songs.length) return nothing;
     const currentId = this._song?.id;
@@ -721,7 +849,7 @@ export class Widget extends SunPanelWidgetElement {
     const abs = this._isAbs;
     return html`<div class="controls ${compact ? 'compact' : ''} ${abs ? 'abs' : ''}">
       ${abs
-    ? nothing
+    ? html`<span class="ctrl placeholder" aria-hidden="true"></span>`
     : html`<button
         class="ctrl lucky"
         title=${this.t('WIDGET_RANDOM')}
@@ -730,7 +858,7 @@ export class Widget extends SunPanelWidgetElement {
         ${ICON_RANDOM_LISTEN}
       </button>`}
       ${abs
-    ? nothing
+    ? html`<span class="ctrl placeholder" aria-hidden="true"></span>`
     : html`<button
         class="ctrl mode"
         title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_SEQUENCE')}
@@ -884,16 +1012,14 @@ export class Widget extends SunPanelWidgetElement {
         key: `${lyr.songId || ''}:${index}`,
         index,
         text: line.text,
+        wordSynced: Boolean(this._charCues(line)),
       }));
       return html`<div class="lyrics preview ticker" data-song=${lyr.songId} data-window="1">
         <div class="ticker-track">
-          ${repeat(
-    items,
-    (item) => item.key,
+          ${items.map(
     (item) => html`<span
-              class="ticker-line ${item.index === idx ? 'active' : ''}"
+              class="ticker-line ${item.index === idx ? 'active' : ''} ${item.index === idx && item.wordSynced ? 'word-synced' : ''}"
               data-index=${item.index}
-              data-chars=${item.index === idx ? splitChars(item.text).length : nothing}
               style=${item.index === idx ? `--kp:${kp.toFixed(3)}` : nothing}
             >${item.index === idx ? this._charSpans(lyr.lines[item.index]) : item.text}</span><span class="ticker-gap" aria-hidden="true"></span>`,
   )}
@@ -906,9 +1032,8 @@ export class Widget extends SunPanelWidgetElement {
       <div class="lyrics-inner">
         ${lyr.lines.map(
     (line, index) => html`<div
-            class="lyric-line ${index === active ? 'active' : ''} ${index < active ? 'past' : ''}"
+            class="lyric-line ${index === active ? 'active' : ''} ${index < active ? 'past' : ''} ${index === active && this._charCues(line) ? 'word-synced' : ''}"
             data-index=${index}
-            data-chars=${index === active ? splitChars(line.text).length : nothing}
             style=${index === active ? `--kp:${kp.toFixed(3)}` : nothing}
           >${index === active ? this._charSpans(line) : line.text}</div>`,
   )}
@@ -961,53 +1086,48 @@ export class Widget extends SunPanelWidgetElement {
     </div>`;
   }
 
-  /** 当前行逐字 span：换行后仍按全局字符顺序点亮，不会两行同时变色 */
-  _charSpans(line) {
-    return splitChars(line.text).map((char, index) => html`<span class="lyric-char" data-i=${index}>${char}</span>`);
-  }
-
-  /** 逐字时间戳（增强 LRC / OpenSubsonic 词级 cue）映射到字符数组 */
-  _charTimes(line) {
+  /**
+   * 真实词级 cue 展开为逐字符 { start, end }（增强 LRC / OpenSubsonic line.words）。
+   * 没有真实词级时间戳时返回 null，渲染层改用整行平滑强调，不做假逐字动画。
+   */
+  _charCues(line) {
     const words = line?.words;
-    if (!words || !words.length) return null;
+    if (!line?.wordSynced || !words || !words.length) return null;
     const text = splitChars(line.text);
     const plain = words.map((word) => word.text).join('');
     if (splitChars(plain).join('') !== text.join('')) return null;
-    const times = [];
+    const cues = [];
     words.forEach((word) => {
       const count = splitChars(word.text).length;
-      for (let i = 0; i < count; i += 1) times.push(word.time);
+      for (let i = 0; i < count; i += 1) {
+        cues.push({ start: word.time, end: word.end ?? line.end });
+      }
     });
-    return times.length === text.length ? times : null;
+    return cues.length === text.length ? cues : null;
   }
 
-  /** 当前行着色结束时刻：优先行结束时间/词级时间戳，否则按字数估算演唱时长，
-   *  并取「下一行开始」的较小值，避免歌曲间奏把本句填色拖慢 */
+  /** 当前行逐字 span：仅在存在真实词级时间戳时拆分；否则返回整行纯文本 */
+  _charSpans(line) {
+    // 逐字拆分：换行后也严格按第一行 → 第二行的字符顺序填色，杜绝两行同时着色
+    return splitChars(line.text).map((char, index) => html`<span class="lyric-char" data-i=${index}>${char}</span>`);
+  }
+
+  /** 当前行结束时刻：直接使用解析层规范化的 line.end（下一行起点 - 1ms） */
   _lineEnd(active) {
-    const lyr = this.playback.lyrics;
-    const line = lyr?.lines?.[active];
+    const line = this.playback.lyrics?.lines?.[active];
     if (!line) return 1;
-    const chars = splitChars(line.text);
     const start = line.time || 0;
-    const limits = [start + estimateSingSeconds(chars.length, line.text)];
-    if (line.end && line.end > start) limits.push(line.end);
-    const charTimes = this._charTimes(line);
-    if (charTimes && charTimes.length) limits.push(charTimes[charTimes.length - 1] + 0.4);
-    const next = lyr.lines[active + 1];
-    if (next && next.time > start) limits.push(next.time);
-    const end = Math.min(...limits);
-    return end > start + 0.05 ? end : start + 1;
+    return line.end && line.end > start ? line.end : start + 0.5;
   }
 
   /**
-   * 当前行已唱进度 0~1：同步歌词按「本行开始 → 本行演唱结束」插值；
-   * 未同步歌词按播放总进度均分到各行。用于歌词渐变填色与滚动带位移。
+   * 当前行已唱进度 0~1：严格以 audio.currentTime 为唯一时钟，
+   * 在「本行开始 → 本行结束」之间线性插值；无提前量、无字数估算。
    */
   _lineProgress(active) {
     const lyr = this.playback.lyrics;
     if (!lyr || !lyr.lines || !lyr.lines.length || active < 0) return 0;
-    const time = this.playback.currentTime || 0;
-    const effective = lyr.synced ? time + 0.1 : time;
+    const time = player.getCurrentTime() + player.getLyricOffset();
     let start = 0;
     let end = 1;
     if (lyr.synced) {
@@ -1026,17 +1146,18 @@ export class Widget extends SunPanelWidgetElement {
     }
     const span = end - start;
     if (!(span > 0.001)) return 1;
-    return Math.max(0, Math.min(1, (effective - start) / span));
+    return Math.max(0, Math.min(1, (time - start) / span));
   }
 
+  /** 命中规则：audio.currentTime >= line.time，无任何硬编码提前量 */
   _lyricIndex() {
     const lyr = this.playback.lyrics;
     if (!lyr || lyr.status !== 'ready' || !lyr.lines || lyr.lines.length === 0) return -1;
-    const time = this.playback.currentTime || 0;
+    const time = player.getCurrentTime() + player.getLyricOffset();
     if (lyr.synced) {
       let active = -1;
       for (let i = 0; i < lyr.lines.length; i += 1) {
-        if (lyr.lines[i].time <= time + 0.15) active = i;
+        if (lyr.lines[i].time <= time) active = i;
         else break;
       }
       return active;
@@ -1151,12 +1272,18 @@ export class Widget extends SunPanelWidgetElement {
       '--zm-card-color',
       solidColorWithOpacity(this.display.cardSolidColor, this.display.cardSolidOpacity),
     );
+    // 歌词文字色随卡片底色自适应（浅底用深色字、深底用浅色字）
+    const themeVars = lyricThemeVars(this.display, Boolean(this.spCtx?.darkMode));
+    Object.entries(themeVars).forEach(([key, value]) => this.style.setProperty(key, value));
     this._fitLyrics();
     this._syncLyricScroll();
     this._syncChapterScroll();
     this._syncChapterTicker();
     this._syncTimerPopover();
     this._updateLyricChars();
+    // 1×full 连续歌词带：静止（暂停/刚加载）时也按当前进度定位到固定锚点，
+    // 保证当前句停在中间，前后句分别由左右淡入淡出
+    this._updateTicker();
     this._ensureLyricAnimation();
   }
 
@@ -1191,32 +1318,34 @@ export class Widget extends SunPanelWidgetElement {
     return true;
   }
 
-  /** 按字符逐个点亮当前行：换行后也严格按第一行→第二行的顺序推进 */
+  /** 以真实播放时钟逐字点亮当前行；换行后按字符顺序推进，第二行不会与第一行同时填色 */
   _updateLyricChars() {
     const root = this.renderRoot || this.shadowRoot;
     const lyr = this.playback.lyrics;
     if (!root || !lyr || lyr.status !== 'ready' || !lyr.lines?.length) return;
     const active = this._lyricIndex();
     if (active < 0) return;
-    const time = this.playback.currentTime || 0;
+    const time = player.getCurrentTime() + player.getLyricOffset();
     const progress = this._lineProgress(active);
-    const charTimes = this._charTimes(lyr.lines[active]);
+    const cues = this._charCues(lyr.lines[active]);
     root.querySelectorAll('.lyric-line.active, .ticker-line.active').forEach((el) => {
       if (Number(el.dataset.index) !== active) return;
+      el.style.setProperty('--kp', progress.toFixed(3));
       const spans = el.querySelectorAll('.lyric-char');
       if (!spans.length) return;
-      el.style.setProperty('--kp', progress.toFixed(3));
-      const count = spans.length;
-      let lit;
-      if (charTimes && charTimes.length === count) {
-        lit = charTimes.filter((stamp) => time + 0.05 >= stamp).length;
+      if (cues && spans.length === cues.length) {
+        el.classList.add('word-synced');
+        for (let i = 0; i < spans.length; i += 1) {
+          const nextState = time >= cues[i].start ? 'lit' : '';
+          if (spans[i].dataset.state !== nextState) spans[i].dataset.state = nextState;
+        }
       } else {
-        lit = Math.round(progress * count);
-      }
-      for (let i = 0; i < count; i += 1) {
-        const span = spans[i];
-        const nextState = i < lit ? 'lit' : '';
-        if (span.dataset.state !== nextState) span.dataset.state = nextState;
+        // 无词级时间戳：按本行真实起止时间 --kp 顺序点亮字符，换行也只推进第一行后再推进第二行
+        const lit = Math.round(progress * spans.length);
+        for (let i = 0; i < spans.length; i += 1) {
+          const nextState = i < lit ? 'lit' : '';
+          if (spans[i].dataset.state !== nextState) spans[i].dataset.state = nextState;
+        }
       }
     });
   }
@@ -1268,7 +1397,7 @@ export class Widget extends SunPanelWidgetElement {
   /* ---------------------------- 各尺寸布局 ---------------------------- */
 
   /** 封面区域：方形铺满可用空间；黑胶/碟片为居中的正方形舞台，唱臂覆盖在舞台上方 */
-  _artZone(size) {
+  _artZone(size, withToggle = true) {
     const circular = this._artStyle !== 'square';
     const starred = Boolean(this._song?.starred);
     const favTitle = this.t(starred ? 'WIDGET_FAVORITE_REMOVE' : 'WIDGET_FAVORITE_ADD');
@@ -1295,7 +1424,7 @@ export class Widget extends SunPanelWidgetElement {
           </span>`
     : nothing}
         </div>
-        ${this._size === '2x1' ? nothing : this._trackToggle()}
+        ${withToggle ? this._trackToggle() : nothing}
       </div>
     </div>`;
   }
@@ -1321,9 +1450,9 @@ export class Widget extends SunPanelWidgetElement {
     }
     const big = variant === 'big';
     return html`<div class="meta ${big ? 'big' : ''}">
-      <div class="title ${big ? 'big' : ''}" title=${song.title || ''}>
-        ${song.title || '-'}
-      </div>
+      <div class="title ${big ? 'big' : ''}" title=${song.title || ''}>${big && this._size === '2x4'
+  ? html`<span class="title-avoid" aria-hidden="true"></span>`
+  : nothing}${song.title || '-'}</div>
       <div class="artist" title=${song.artist || ''}>${song.artist || '-'}</div>
       ${big ? html`<div class="album" title=${song.album || ''}>${song.album || ''}</div>` : nothing}
     </div>`;
@@ -1379,13 +1508,14 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _renderFull() {
-    // 1×full 通栏：左侧独立正方形封面；右侧上方单行歌曲信息，下方单行自右向左滚动歌词
+    // 1×full 通栏：CSS Grid 固定两列（左列 = 左侧正方形唱片，右列自适应）；
+    // 歌单入口（唱针/三角）提升到卡片层级，避免被 .body（z-index:1）限制在控件感应区（z-index:3）之下
     const showLyrics = this.display.showLyrics && LYRICS_SIZES.has('1xfull');
     return html`<div class="${this._cardClass('1xfull')}" @click=${this._handleCardClick}>
       <div class="glass"></div>
-      ${this._openMainButton()} ${this._timerChip()}
+      ${this._openMainButton()} ${this._timerChip()} ${this._trackToggle()}
       <div class="body full-body">
-        ${this._artZone(200)}
+        ${this._artZone(200, false)}
         <div class="full-side">
           ${this._meta('full')}
           ${showLyrics ? this._lyricsBlock() : nothing}
@@ -1454,7 +1584,7 @@ export class Widget extends SunPanelWidgetElement {
     }
     this._unbindTimerDismiss();
     if (this._favToastTimer) {
-      clearTimeout(this._favToastTimer);
+      this.spCtx?.api?.timer?.clearTimeout?.(this._favToastTimer);
       this._favToastTimer = 0;
     }
   }
@@ -1567,19 +1697,25 @@ export class Widget extends SunPanelWidgetElement {
       min-height: 0;
       width: 100%;
     }
-    /* 1×full：左侧独立正方形封面，右侧歌曲信息行 + 歌词区上下居中 */
+    /* 1×full：CSS Grid 固定两列，左列宽严格等于内容区高度（正方形唱片），
+       右列承载歌曲信息 / 歌词带 / 控件感应区，三槽位与三媒体库布局完全一致 */
     .full-body {
-      flex-direction: row;
+      display: grid;
+      /* 第一列由唱片自身高度 + 1:1 比例决定，不依赖 cqh（在 .body 上声明 cqh 会回退到视口） */
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: 100%;
       align-items: stretch;
       gap: 12px;
     }
     .full-body .art-zone {
+      grid-column: 1;
       height: 100%;
-      width: 100cqh;
-      flex: 0 0 100cqh;
+      width: auto;
+      aspect-ratio: 1 / 1;
     }
     .full-side {
-      flex: 1;
+      grid-column: 2;
+      /* 不设 relative：内部歌词带以 .card 为基准，按卡片 25% 对齐昨天的位置 */
       min-width: 0;
       height: 100%;
       display: flex;
@@ -1588,14 +1724,11 @@ export class Widget extends SunPanelWidgetElement {
       gap: 0;
       padding: 0;
     }
-    /* 歌曲信息占据右侧上方、歌词带固定在卡片 1/4 之后的下方区域 */
+    /* 歌词带与提示文案相对右侧列左缘定位，与各媒体库控件左缘完全一致 */
     .full-side .lyrics {
       margin: 0;
       flex: none;
       align-self: stretch;
-    }
-    .full-side .lyrics.ticker {
-      margin: 0;
     }
     .full-side .lyrics.empty {
       align-self: flex-start;
@@ -1660,12 +1793,14 @@ export class Widget extends SunPanelWidgetElement {
       gap: clamp(6px, 2.6cqh, 12px);
       padding: 14px 20px 12px 0;
     }
-    /* 2×4：歌名信息靠上，歌词区靠下并与信息留出空隙（见 .size-2x4 .lyrics 的 margin-top:auto） */
+    /* 2×4：封面保持 42% 不变；右侧歌名信息与歌词延伸到卡片右缘，
+       只有标题第一行通过首行占位避让右上角 logo（logo 与文字不重叠即可） */
     .size-2x4 .side {
       justify-content: flex-start;
-      gap: clamp(12px, 5cqh, 26px);
-      /* 歌词区加宽到接近卡片右缘；标题单独向右留出 logo 避让 */
-      padding: 10px 0;
+      gap: clamp(6px, 3.6cqh, 18px);
+      /* 借出卡片右侧内边距，让歌词区/文字贴到卡片右边 */
+      margin-right: -10px;
+      padding: 8px 0;
     }
     .size-4x4 .side {
       gap: 10px;
@@ -1677,7 +1812,7 @@ export class Widget extends SunPanelWidgetElement {
     }
     .size-2x4 .meta {
       gap: 2px;
-      padding-right: 20px;
+      padding-right: 0;
     }
     .four-side .meta {
       gap: 4px;
@@ -1722,11 +1857,27 @@ export class Widget extends SunPanelWidgetElement {
       text-align: center;
       text-wrap: pretty;
     }
-    /* 2×4：整体字号加大 */
+    /* 2×4：整体字号加大；标题最多两行，第一行右侧避让右上角 logo，第二行可用满整行宽度 */
     .size-2x4 .title.big {
+      display: block;
       font-size: 25px;
       font-size: clamp(21px, 12.5cqh, 27px);
       line-height: 1.25;
+      /* 覆盖 .title.big 的 balance：balance 会在避让区下把字提前挤到第二行（如“人”字），
+         改为自然换行，第一行铺到 logo 左侧，第二行铺满整行 */
+      text-wrap: wrap;
+      max-height: 2.5em;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .size-2x4 .title-avoid {
+      float: right;
+      /* 右侧 logo 按钮 30px + 右边距 7px = 37px，避让区取 38px：
+         首行文字可贴到 logo 左侧 1px 外（字形自带边距，视觉约 2px，不重叠），
+         避免恰好差 1px 把最后一个字挤到第二行（如“2002年的第一场雪”的“雪”） */
+      width: 38px;
+      height: 1.25em;
+      pointer-events: none;
     }
     /* 1×full：右侧单行歌曲信息（大字号歌名 + 歌手 · 专辑），整行铺满 */
     .full-meta {
@@ -2260,6 +2411,20 @@ export class Widget extends SunPanelWidgetElement {
       width: 15px;
       height: 15px;
     }
+    /* 1×full：唱针/三角入口提升到卡片层级并对齐左侧唱片舞台左上角，
+       层级高于控件感应区；黑胶唱臂整块可点，避免小尺寸下热区过小点不到 */
+    .size-1xfull .track-toggle {
+      left: 10px;
+      top: 10px;
+      z-index: 9;
+    }
+    .size-1xfull .track-toggle.arm {
+      bottom: 10px;
+      width: auto;
+      height: auto;
+      aspect-ratio: 1 / 1;
+      pointer-events: auto;
+    }
     .timer-chip {
       position: absolute;
       top: 8px;
@@ -2579,11 +2744,10 @@ export class Widget extends SunPanelWidgetElement {
     .size-2x2 .controls-layer .ctrl.lucky .clef-glyph {
       font-size: 13px;
     }
-    /* 1×full：控件感应区后移到卡片 1/4 之后（与歌词区左边界对齐），
-       右侧避开音乐库按钮；左侧歌单与右侧入口均可直接操作 */
+    /* 1×full：控件感应区恢复昨天的位置（卡片 1/4 之后，避开左侧唱片与歌名），
+       宽度收敛到右侧 38px 前；歌单入口位于左侧唱片，层级更高不受影响 */
     .size-1xfull .controls-zone {
       position: absolute;
-      /* 与歌词区左边界精确对齐（歌词相对 .body 定位，此处相对 .card，需补 padding 差） */
       left: calc(25% + 5px);
       right: 38px;
       top: 0;
@@ -2730,13 +2894,15 @@ export class Widget extends SunPanelWidgetElement {
       justify-content: center;
       gap: 6px;
     }
-    /* 有声书取消随便听听 / 播放模式后，剩余 5 键补位居中且尺寸不变形 */
-    .controls.abs {
-      gap: clamp(8px, 2.4cqw, 16px);
-      padding: 0 4px;
-    }
+    /* 有声书取消随便听听 / 播放模式后，以等宽占位补齐 7 键，
+       保证三槽位在 1×full 及各尺寸下控件条位置、间距、尺寸完全一致 */
     .controls.abs .ctrl { flex: 0 0 auto; }
-    .controls.mini.abs { gap: 10px; }
+    .controls.abs .ctrl.placeholder {
+      visibility: hidden;
+      pointer-events: none;
+      background: transparent;
+    }
+    .controls.mini.abs { gap: 6px; }
     .ctrl {
       position: relative;
       width: 30px;
@@ -2874,7 +3040,7 @@ export class Widget extends SunPanelWidgetElement {
       font-size: inherit;
       line-height: 1.18;
       font-weight: 700;
-      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+      text-shadow: var(--zm-ticker-shadow, 0 1px 3px rgba(0, 0, 0, 0.55));
       will-change: transform;
       transform: translate3d(0, 0, 0);
     }
@@ -2882,12 +3048,12 @@ export class Widget extends SunPanelWidgetElement {
       position: relative;
       flex: none;
       white-space: nowrap;
-      color: rgba(255, 255, 255, 0.32);
+      color: var(--zm-ticker-idle, rgba(255, 255, 255, 0.32));
       transition: color 0.22s ease, text-shadow 0.22s ease;
     }
     .ticker-line.active {
-      color: rgba(255, 255, 255, 0.72);
-      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+      color: var(--zm-ticker-active, rgba(255, 255, 255, 0.72));
+      text-shadow: var(--zm-ticker-shadow, 0 1px 4px rgba(0, 0, 0, 0.6));
     }
     .ticker-gap {
       flex: none;
@@ -2912,6 +3078,10 @@ export class Widget extends SunPanelWidgetElement {
     /* 2×4：字号恒定不随句子变化，收窄到约 10 字一行；超长句自动换行并逐字点亮 */
     .size-2x4 .lyrics {
       margin-top: auto;
+      font-size: clamp(16px, 12cqh, 23px);
+    }
+    /* 有声书章节保留原字号，避免三行章节窗口在卡片底部被裁切 */
+    .size-2x4 .lyrics.preview.chapters {
       font-size: clamp(15px, 10.5cqh, 22px);
     }
     .size-2x4 .lyrics.preview[data-window='2'] {
@@ -2929,7 +3099,7 @@ export class Widget extends SunPanelWidgetElement {
     .size-4x4 .lyric-line {
       text-align: center;
     }
-    /* 1×full：歌词从卡片 1/4 之后开始，字号与歌名一致，左右两端淡入淡出 */
+    /* 1×full：歌词从右侧列左缘开始，与控件左缘完全对齐，左右两端淡入淡出 */
     .size-1xfull .lyrics {
       font-size: clamp(16px, 34cqh, 48px);
       line-height: 1.2;
@@ -2953,7 +3123,7 @@ export class Widget extends SunPanelWidgetElement {
     }
     /* 切换句子时整句淡入淡出，配合两端遮罩实现歌词淡入淡出效果 */
     .size-1xfull .ticker-line {
-      opacity: 0.5;
+      opacity: var(--zm-ticker-dim, 0.5);
       transition: color 0.35s ease, text-shadow 0.35s ease, opacity 0.45s ease;
     }
     .size-1xfull .ticker-line.active {
@@ -2971,7 +3141,7 @@ export class Widget extends SunPanelWidgetElement {
       align-items: center;
       justify-content: center;
       font-size: 12px;
-      color: rgba(255, 255, 255, 0.55);
+      color: var(--zm-lyric-empty, rgba(255, 255, 255, 0.55));
       -webkit-mask-image: none;
       mask-image: none;
     }
@@ -2985,15 +3155,15 @@ export class Widget extends SunPanelWidgetElement {
       position: relative;
       font-size: inherit;
       line-height: 1.42;
-      color: rgba(255, 255, 255, 0.5);
+      color: var(--zm-lyric-idle, rgba(255, 255, 255, 0.5));
       text-align: left;
       white-space: pre-wrap;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+      text-shadow: var(--zm-lyric-shadow, 0 1px 2px rgba(0, 0, 0, 0.4));
       transition: color 0.2s ease, transform 0.2s ease;
       transform-origin: left center;
     }
     .lyric-line.past {
-      color: rgba(255, 255, 255, 0.34);
+      color: var(--zm-lyric-past, rgba(255, 255, 255, 0.34));
     }
     .lyric-line.active {
       color: rgba(255, 255, 255, 0.82);
@@ -3003,11 +3173,12 @@ export class Widget extends SunPanelWidgetElement {
     .lyrics.preview .lyric-line.active {
       transform: none;
     }
-    /* 逐字渐变着色：父级承载青→蓝紫→粉渐变，字符按已唱顺序逐个透明化以透出渐变；
-       换行后的第二行必须等第一行全部字符点亮后才开始，不会两行同时变色 */
+    /* 渐变着色：整行铺满渐变，由 .lyric-char[data-state='lit'] 按真实进度逐字透出；
+       换行后仍按字符顺序先后填色，不会两行同时着色 */
     .lyric-line.active,
     .ticker-line.active {
-      background: linear-gradient(90deg, #67e8f9 0%, #818cf8 46%, #e879f9 100%);
+      background-image: var(--zm-lyric-grad, linear-gradient(90deg, #67e8f9 0%, #818cf8 46%, #e879f9 100%));
+      background-repeat: no-repeat;
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
@@ -3047,7 +3218,7 @@ export class Widget extends SunPanelWidgetElement {
     .size-2x4 .lyrics.preview.chapters[data-window='3'] {
       height: calc(3 * 1.42em);
     }
-    /* 1×full：章节带与普通歌词带一样从控件感应区左缘开始，右端避开音乐库按钮 */
+    /* 1×full：章节带与普通歌词带同锚定右侧列左缘，与控件左缘完全对齐 */
     .size-1xfull .full-side .lyrics.chapter-ticker {
       position: absolute;
       left: 25%;
@@ -3093,15 +3264,51 @@ export class Widget extends SunPanelWidgetElement {
       text-shadow: 0 0 14px rgba(147, 197, 253, 0.55);
     }
     .lyric-char {
-      color: rgba(255, 255, 255, 0.72);
-      -webkit-text-fill-color: rgba(255, 255, 255, 0.72);
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+      color: var(--zm-lyric-char, rgba(255, 255, 255, 0.72));
+      -webkit-text-fill-color: var(--zm-lyric-char, rgba(255, 255, 255, 0.72));
+      text-shadow: var(--zm-lyric-shadow, 0 1px 2px rgba(0, 0, 0, 0.4));
       transition: color 0.08s linear, -webkit-text-fill-color 0.08s linear;
     }
     .lyric-char[data-state='lit'] {
       color: transparent;
       -webkit-text-fill-color: transparent;
       text-shadow: none;
+    }
+    .size-1xfull .track-panel {
+      z-index: 10;
+    }
+    .size-2x1 .track-panel {
+      z-index: 8;
+    }
+    /* 2×1 竖版：唱针恢复后，曲目清单按 76px 高度紧凑展示 */
+    .size-2x1 .track-panel {
+      padding: 5px 6px;
+      gap: 3px;
+      min-width: min(96px, 88%);
+      max-width: min(78%, 240px);
+    }
+    .size-2x1 .track-panel-head {
+      gap: 4px;
+    }
+    .size-2x1 .track-panel-title {
+      font-size: 10px;
+    }
+    .size-2x1 .track-close {
+      width: 16px;
+      height: 16px;
+      font-size: 11px;
+    }
+    .size-2x1 .track-item {
+      padding: 2px 4px;
+      font-size: 10px;
+      gap: 3px;
+    }
+    .size-2x1 .track-item-index {
+      width: 12px;
+      font-size: 9px;
+    }
+    .size-2x1 .track-item-name {
+      max-width: 180px;
     }
     .track-panel {
       position: absolute;
