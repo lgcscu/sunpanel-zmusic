@@ -179,6 +179,7 @@ export class Widget extends SunPanelWidgetElement {
     this._docKeyHandler = null;
     this._randomPending = false;
     this._tickerRaf = 0;
+    this._visibilityHandler = null;
     this.favToast = '';
     this._favPending = false;
     this._favToastTimer = 0;
@@ -195,6 +196,12 @@ export class Widget extends SunPanelWidgetElement {
         this._syncDisplay(snapshot.config || this.spCtx?.widgetInfo?.config);
       }
     });
+    if (typeof document !== 'undefined' && !this._visibilityHandler) {
+      this._visibilityHandler = () => {
+        if (!document.hidden && this.playback?.playing) this._ensureLyricAnimation();
+      };
+      document.addEventListener('visibilitychange', this._visibilityHandler);
+    }
     player.initPlayer(this.spCtx?.api).catch((error) => {
       console.warn('[zmusic] 初始化播放器失败', error);
     });
@@ -1456,6 +1463,8 @@ export class Widget extends SunPanelWidgetElement {
     if (this._tickerRaf) return;
     const step = () => {
       this._tickerRaf = 0;
+      // 后台标签页停止帧动画，回到前台由 visibilitychange 重新拉起
+      if (typeof document !== 'undefined' && document.hidden) return;
       this._updateLyricChars();
       if (this._size === '1xfull') this._updateTicker();
       if (this.playback.playing) this._tickerRaf = requestAnimationFrame(step);
@@ -1678,6 +1687,10 @@ export class Widget extends SunPanelWidgetElement {
     if (this._unsubscribe) {
       player.unsubscribe(this._unsubscribe);
       this._unsubscribe = null;
+    }
+    if (this._visibilityHandler) {
+      document.removeEventListener('visibilitychange', this._visibilityHandler);
+      this._visibilityHandler = null;
     }
     if (this._tickerRaf) {
       cancelAnimationFrame(this._tickerRaf);

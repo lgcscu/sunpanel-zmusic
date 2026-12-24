@@ -118,8 +118,8 @@ unzip -p packages/lgcscu-zmusic-1.3.7.zip app.json
 ## 7. 安装包校验值（v1.3.7）
 
 - 文件：`packages/lgcscu-zmusic-1.3.7.zip`
-- 大小：221004 字节
-- SHA-256：`02de9dcdd31c052ef0ebe0b3164bbb358bb33d582e595a1f64c3598f48659cbd`
+- 大小：221582 字节（含后台暂停自动恢复修订）
+- SHA-256：`88ecd44fde88acedbe221d2cf0aea5d826644fb359ea928893ecbc717e167033`
 
 ## 8. 历史版本
 

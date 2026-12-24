@@ -100,6 +100,18 @@ function normalizeTimer(saved) {
 const state = { ...initialState };
 let api = null;
 let audio = null;
+/** 区分主动暂停与浏览器后台被动暂停，用于页面回到前台自动恢复播放 */
+let pauseIntent = false;
+let autoResumePending = false;
+let visibilityBound = false;
+let lastHiddenAt = 0;
+/** 音源异常时保留进度重连，最多一次，避免无限重试 */
+let streamRetryCount = 0;
+let streamRetryTimer = null;
+let lastStreamKey = '';
+/** 组件全部退订后的延迟释放，避免页面瞬时隐藏 / 重建导致断播 */
+let audioReleaseTimer = null;
+let autoResumeTimer = null;
 /** 初始化只执行一次：卡片与主页面同时挂载时共用同一任务，避免重复读取平台存储 */
 let initPromise = null;
 let lastEmitTime = -1;
@@ -175,10 +187,10 @@ function fireTimer() {
     try {
       if (state.fadeInOut) {
         fadeVolume(0, 250).then(() => {
-          audio?.pause();
+          pauseAudio(audio);
         });
       } else {
-        audio.pause();
+        pauseAudio(audio);
       }
     } catch {
       // 忽略暂停失败
@@ -187,6 +199,104 @@ function fireTimer() {
   state.playing = false;
   persist();
   emit();
+}
+
+/** 标记主动暂停，避免 pause 事件被误判为浏览器后台暂停 */
+function pauseAudio(element = audio) {
+  if (!element) return;
+  pauseIntent = true;
+  try {
+    element.pause();
+  } catch {
+    pauseIntent = false;
+  }
+}
+
+function cancelStreamRetry() {
+  if (streamRetryTimer != null) {
+    api?.timer?.clearTimeout?.(streamRetryTimer);
+    streamRetryTimer = null;
+  }
+}
+
+function cancelAudioRelease() {
+  if (audioReleaseTimer != null) {
+    api?.timer?.clearTimeout?.(audioReleaseTimer);
+    audioReleaseTimer = null;
+  }
+}
+
+/** 后台暂停 / 自动播放受限后，回到前台重新发声 */
+function resumeFromBackground() {
+  const element = audio;
+  if (autoResumeTimer != null) {
+    api?.timer?.clearTimeout?.(autoResumeTimer);
+    autoResumeTimer = null;
+  }
+  autoResumePending = false;
+  if (!element || !state.playing || !currentSong()) return;
+  pauseIntent = false;
+  if (!element.getAttribute('src')) {
+    playCurrent();
+    return;
+  }
+  const result = element.play();
+  if (result && typeof result.catch === 'function') {
+    result.catch(() => reconnectStream());
+  }
+}
+
+function scheduleAutoResume(delay = 0) {
+  const timerApi = api?.timer;
+  if (autoResumeTimer != null) {
+    timerApi?.clearTimeout?.(autoResumeTimer);
+    autoResumeTimer = null;
+  }
+  if (timerApi?.setTimeout) {
+    autoResumeTimer = timerApi.setTimeout(() => resumeFromBackground(), delay);
+  } else {
+    resumeFromBackground();
+  }
+}
+
+/** 流异常时按原进度重连一次，仍失败才向用户报错 */
+function reconnectStream() {
+  if (!state.playing || !currentSong() || streamRetryCount >= 1) {
+    state.playing = false;
+    state.error = '音频加载失败，请检查「播放地址」是否可被浏览器访问';
+    emit();
+    return;
+  }
+  streamRetryCount += 1;
+  const at = audio ? (audio.currentTime || state.currentTime || 0) : (state.currentTime || 0);
+  cancelStreamRetry();
+  const run = () => {
+    streamRetryTimer = null;
+    if (!state.playing || !currentSong()) return;
+    pendingStartAt = at;
+    playCurrent();
+  };
+  const timerApi = api?.timer;
+  if (timerApi?.setTimeout) streamRetryTimer = timerApi.setTimeout(run, 600);
+  else run();
+}
+
+/** 页面从后台恢复时，若播放意图仍为真但音频被浏览器暂停，则自动续播 */
+function bindVisibilityRecovery() {
+  if (visibilityBound || typeof document === 'undefined') return;
+  visibilityBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') {
+      lastHiddenAt = Date.now();
+      return;
+    }
+    if (autoResumePending || (state.playing && audio && audio.paused && audio.getAttribute('src'))) {
+      lastHiddenAt = 0;
+      resumeFromBackground();
+    } else {
+      syncMediaSession(true);
+    }
+  });
 }
 
 /** 单曲循环在启用「按曲目定时」时改为手动重播，否则原生 loop 不会触发 ended，定时永远不会结束 */
@@ -744,13 +854,28 @@ function ensureAudio() {
     emit();
   });
   audio.addEventListener('play', () => {
+    pauseIntent = false;
+    autoResumePending = false;
+    streamRetryCount = 0;
     state.playing = true;
     state.error = '';
     emit();
   });
   audio.addEventListener('pause', () => {
-    state.playing = false;
+    const fromBackground = typeof document === 'undefined'
+      ? false
+      : (document.hidden || Date.now() - lastHiddenAt < 2000);
+    const passive = !pauseIntent && state.playing && fromBackground;
+    pauseIntent = false;
     if (isAbs()) reportAbsProgress(true);
+    if (passive) {
+      autoResumePending = true;
+      // pause 事件可能在页面已经恢复可见后才派发，此时直接安排恢复
+      if (typeof document !== 'undefined' && !document.hidden) scheduleAutoResume(120);
+      return;
+    }
+    autoResumePending = false;
+    state.playing = false;
     emit();
   });
   audio.addEventListener('ended', () => {
@@ -774,6 +899,7 @@ function ensureAudio() {
         state.currentTime = 0;
         lastEmitTime = -1;
         emit();
+        pauseIntent = false;
         const result = audio.play();
         if (result && typeof result.catch === 'function') result.catch(() => {});
       } catch {
@@ -784,6 +910,11 @@ function ensureAudio() {
     goTo(1, true);
   });
   audio.addEventListener('error', () => {
+    if (autoResumePending || state.playing) {
+      autoResumePending = false;
+      reconnectStream();
+      return;
+    }
     state.playing = false;
     state.error = '音频加载失败，请检查「播放地址」是否可被浏览器访问';
     emit();
@@ -971,7 +1102,7 @@ export async function refreshConfig(savedConfig = null) {
   // 切换媒体库后旧队列的歌曲 ID 不再有效：停止播放并清空队列，避免串库错播
   if (audio) {
     try {
-      audio.pause();
+      pauseAudio(audio);
       audio.removeAttribute('src');
       audio.load();
     } catch {
@@ -1053,10 +1184,18 @@ export async function setLyricOffset(seconds) {
 }
 
 export function subscribe(listener) {
+  cancelAudioRelease();
   listeners.add(listener);
+  bindVisibilityRecovery();
   listener(getState());
   ensureTimerTick();
-  return () => listeners.delete(listener);
+  // 组件重建时若播放意图仍在但音频被暂停，页面可见则立即续播
+  if (state.playing && audio && audio.paused && audio.getAttribute('src')
+    && typeof document !== 'undefined' && !document.hidden) {
+    scheduleAutoResume(120);
+  }
+  // 返回原回调，供组件在 onDisconnected 中传入 unsubscribe 正确退订
+  return listener;
 }
 
 /** 载入队列后首个音源的起始偏移（有声书续播用，秒） */
@@ -1135,7 +1274,7 @@ export function dequeue(songs) {
     const wasPlaying = state.playing;
     state.index = nextQueue.length > 0 ? Math.min(state.index, nextQueue.length - 1) : -1;
     const element = ensureAudio();
-    element.pause();
+    pauseAudio(element);
     if (nextQueue.length === 0) {
       state.playing = false;
       state.currentTime = 0;
@@ -1243,6 +1382,12 @@ export function playCurrent() {
   }
   const startAt = pendingStartAt;
   pendingStartAt = 0;
+  const key = songKey(song);
+  if (lastStreamKey !== key) {
+    lastStreamKey = key;
+    streamRetryCount = 0;
+    cancelStreamRetry();
+  }
   scheduleLyrics(song);
   ensureSongCover(song);
   if (isAbs()) loadAbsBookmarks(song);
@@ -1251,7 +1396,7 @@ export function playCurrent() {
     element.loop = shouldUseNativeLoop();
     element.src = resolveStreamUrl(song);
     element.volume = state.fadeInOut ? 0 : state.volume;
-    if (isAbs() && startAt > 0) {
+    if (startAt > 0) {
       const applyStart = () => {
         try {
           element.currentTime = startAt;
@@ -1271,6 +1416,7 @@ export function playCurrent() {
     state.error = '';
     emit();
     preloadNeighbors();
+    pauseIntent = false;
     const result = element.play();
     if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') {
@@ -1301,15 +1447,16 @@ export function togglePlay() {
   }
   if (element.paused) {
     if (state.fadeInOut) element.volume = 0;
+    pauseIntent = false;
     const result = element.play();
     if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') result.catch(() => {});
   } else if (state.fadeInOut) {
     fadeVolume(0, 250).then((ok) => {
-      if (ok !== false) element.pause();
+      if (ok !== false) pauseAudio(element);
     });
   } else {
-    element.pause();
+    pauseAudio(element);
   }
 }
 
@@ -1328,6 +1475,7 @@ export function restart() {
     state.error = '';
     emit();
     if (state.fadeInOut) audio.volume = 0;
+    pauseIntent = false;
     const result = audio.play();
     if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') result.catch(() => {});
@@ -1508,10 +1656,11 @@ function fadeVolume(target, duration) {
         resolve(true);
         return;
       }
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(step);
-      } else if (api?.timer?.setTimeout) {
+      // 所有调度优先走平台定时器，避免后台标签页 rAF 停摆导致淡出卡住
+      if (api?.timer?.setTimeout) {
         api.timer.setTimeout(step, 16);
+      } else if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(step);
       } else {
         resolve(false);
       }
@@ -2039,6 +2188,7 @@ function ensureMediaSession() {
         return;
       }
       if (element.paused) {
+        pauseIntent = false;
         const result = element.play();
         if (result && typeof result.catch === 'function') result.catch(() => {});
       }
@@ -2046,7 +2196,7 @@ function ensureMediaSession() {
     bind('pause', () => {
       if (!audio) return;
       try {
-        audio.pause();
+        pauseAudio(audio);
       } catch {
         // 忽略暂停失败
       }
@@ -2054,7 +2204,7 @@ function ensureMediaSession() {
     bind('stop', () => {
       if (!audio) return;
       try {
-        audio.pause();
+        pauseAudio(audio);
         audio.currentTime = 0;
       } catch {
         // 忽略停止失败
@@ -2175,17 +2325,36 @@ export async function toggleCurrentStarred() {
 /** 组件卸载时调用；所有订阅者离开后释放音频资源 */
 export function unsubscribe(listener) {
   listeners.delete(listener);
-  if (listeners.size === 0) {
-    stopTimerTick();
+  if (listeners.size > 0) return;
+  stopTimerTick();
+  cancelStreamRetry();
+  clearMediaSession();
+  autoResumePending = false;
+  if (autoResumeTimer != null) {
+    api?.timer?.clearTimeout?.(autoResumeTimer);
+    autoResumeTimer = null;
   }
-  if (listeners.size === 0) {
-    clearMediaSession();
-  }
-  if (listeners.size === 0 && audio) {
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
-    audio.remove();
+  cancelAudioRelease();
+  // 延迟释放音频：页面瞬时隐藏或组件重建时保留播放，超时无订阅者再释放
+  const release = () => {
+    audioReleaseTimer = null;
+    if (listeners.size > 0 || !audio) return;
+    state.playing = false;
+    persist();
+    pauseAudio(audio);
+    try {
+      audio.removeAttribute('src');
+      audio.load();
+      audio.remove();
+    } catch {
+      // 忽略释放失败
+    }
     audio = null;
+  };
+  const timerApi = api?.timer;
+  if (timerApi?.setTimeout) {
+    audioReleaseTimer = timerApi.setTimeout(release, 30000);
+  } else {
+    release();
   }
 }
