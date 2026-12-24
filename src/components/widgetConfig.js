@@ -470,7 +470,25 @@ export class WidgetConfig extends SunPanelPageElement {
     </div>`;
   }
 
-  /** 卡片外观实时预览：底色（含不透明度棋盘格）、圆角、图标、模糊一并呈现 */
+  /** 预览封面：与卡片 _artwork 一致地呈现方形封面 / 黑胶唱片 / 纯黑胶碟片 */
+  _previewArt(iconKey, icon) {
+    const style = this.form.coverStyle;
+    if (style === 'vinyl') {
+      return html`<div class="tp-art tp-vinyl">
+        <div class="tp-vinyl-cover"></div>
+      </div>`;
+    }
+    if (style === 'disc') {
+      return html`<div class="tp-art tp-disc">
+        <div class="tp-disc-center ${iconKey === 'zmusic' ? 'lib-lib1' : ''}">
+          <img src=${icon} alt="" />
+        </div>
+      </div>`;
+    }
+    return html`<div class="tp-art tp-square"></div>`;
+  }
+
+  /** 卡片外观实时预览：底色（含不透明度棋盘格）、圆角、封面样式、图标、模糊一并呈现 */
   _tonePreview() {
     const tone = this.form.cardTone;
     const radius = { system: '16px', small: '8px', medium: '16px', large: '24px' }[this.form.cardRadius] || '16px';
@@ -491,7 +509,7 @@ export class WidgetConfig extends SunPanelPageElement {
         class="tone-preview"
         style=${`background:${bg};background-size:${bgSize};border-radius:${radius};-webkit-backdrop-filter:${blur};backdrop-filter:${blur}`}
       >
-        <div class="tp-art"></div>
+        ${this._previewArt(iconKey, icon)}
         <div class="tp-meta">
           <span class="tp-title">正在播放的歌曲</span>
           <span class="tp-artist">歌手 · 专辑</span>
@@ -696,7 +714,52 @@ export class WidgetConfig extends SunPanelPageElement {
             border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 4px 14px rgba(0,0,0,0.22);
             display: flex; align-items: center; gap: 8px; padding: 7px; color: #fff;
           }
-          .tp-art { width: 48px; height: 48px; flex: none; border-radius: 6px; background: linear-gradient(135deg, #cc74fe, #876cf2); }
+          /* 封面样式预览：方形封面 / 黑胶唱片 / 纯黑胶碟片，与卡片一致 */
+          .tp-art { position: relative; width: 48px; height: 48px; flex: none; overflow: hidden; }
+          .tp-art.tp-square {
+            border-radius: 6px;
+            background: linear-gradient(135deg, #cc74fe, #876cf2);
+          }
+          .tp-art.tp-square::after {
+            content: ''; position: absolute; inset: 0;
+            background: radial-gradient(circle at 28% 24%, rgba(255,255,255,0.38), transparent 58%);
+          }
+          .tp-art.tp-vinyl,
+          .tp-art.tp-disc {
+            border-radius: 50%;
+            background: repeating-radial-gradient(
+              circle at 50% 50%,
+              #0e0e11 0 2px, #1a1a1f 2px 3px, #0f0f12 3px 5px
+            );
+            box-shadow: 0 3px 10px rgba(0,0,0,0.45), inset 0 0 0 1px rgba(255,255,255,0.07);
+            display: flex; align-items: center; justify-content: center;
+          }
+          .tp-art.tp-vinyl::before,
+          .tp-art.tp-disc::before {
+            content: ''; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+            background: conic-gradient(
+              from 30deg,
+              rgba(255,255,255,0.12), rgba(255,255,255,0) 20%,
+              rgba(255,255,255,0.06) 46%, rgba(255,255,255,0) 70%, rgba(255,255,255,0.1)
+            );
+          }
+          .tp-vinyl-cover {
+            position: relative; z-index: 1; width: 64%; height: 64%; border-radius: 50%;
+            background: linear-gradient(135deg, #cc74fe, #876cf2);
+            border: 1px solid rgba(0,0,0,0.45);
+            box-shadow: 0 0 0 1px rgba(0,0,0,0.32);
+          }
+          .tp-disc-center {
+            position: relative; z-index: 1; width: 34%; height: 34%; border-radius: 50%;
+            overflow: hidden; display: flex; align-items: center; justify-content: center;
+            background: #fff;
+          }
+          .tp-disc-center::after {
+            content: ''; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+            box-shadow: inset 0 1px 3px rgba(30,10,60,0.18);
+          }
+          .tp-disc-center img { width: 100%; height: 100%; object-fit: contain; display: block; }
+          .tp-disc-center.lib-lib1 img { object-fit: cover; transform: scale(1.36); }
           .tp-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
           .tp-title { font-size: 12px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
           .tp-artist { font-size: 10px; color: rgba(255,255,255,0.7); white-space: nowrap; }
@@ -771,7 +834,6 @@ export class WidgetConfig extends SunPanelPageElement {
               <label class="check"><input type="checkbox" .checked=${f.showLyrics} @change=${(e) => this._update('showLyrics', e.target.checked)} />${this.t('CFG_LABEL_SHOW_LYRICS')}</label>
               <label class="check"><input type="checkbox" .checked=${f.showControls} @change=${(e) => this._update('showControls', e.target.checked)} />${this.t('CFG_LABEL_SHOW_CONTROLS')}</label>
               <label class="check"><input type="checkbox" .checked=${f.showFavorite} @change=${(e) => this._update('showFavorite', e.target.checked)} />${this.t('CFG_LABEL_SHOW_FAVORITE')}</label>
-              <label class="check"><input type="checkbox" .checked=${f.autoOpen} @change=${(e) => this._update('autoOpen', e.target.checked)} />${this.t('CFG_LABEL_AUTO_OPEN')}</label>
             </div>
             <div class="hint">${this.t('CFG_HINT_SHOW_LYRICS')}</div>
           </section>

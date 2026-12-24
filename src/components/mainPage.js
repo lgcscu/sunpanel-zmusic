@@ -1,7 +1,15 @@
 import { SunPanelPageElement } from '@sun-panel/micro-app';
 import { html, nothing } from 'lit';
 import * as player from '../lib/player.js';
-import { subsonicCall, getCoverUrl, asArray, formatDuration } from '../lib/subsonic.js';
+import {
+  subsonicCall,
+  subsonicCreatePlaylist,
+  subsonicUpdatePlaylist,
+  subsonicDeletePlaylist,
+  coverUrlCandidates,
+  asArray,
+  formatDuration,
+} from '../lib/subsonic.js';
 import {
   absGetLibraries,
   absGetLibraryItems,
@@ -17,6 +25,7 @@ import {
   absBookMeta,
   absNormalizeProgress,
 } from '../lib/audiobookshelf.js';
+import { BRAND_ICONS, SLOT_BRAND } from '../lib/brand-icons.js';
 import {
   modeButtonInner,
   MODE_LABEL_KEY,
@@ -29,6 +38,9 @@ import {
   ICON_TIMER,
   ICON_RANDOM_LISTEN,
 } from '../lib/playback-ui.js';
+
+/** 主页面歌曲列表每页数量：按 900×820 弹窗内 48px 行高实测，10 首一页无需滚动即可完整显示 */
+const MAIN_PAGE_SIZE = 10;
 
 const TABS = [
   { key: 'newest', label: 'MAIN_TAB_NEWEST' },
@@ -74,7 +86,10 @@ export class MainPage extends SunPanelPageElement {
     detail: { type: Object, attribute: false },
     seriesGroups: { type: Array, attribute: false },
     searchResult: { type: Object, attribute: false },
+    selectedSongs: { type: Object, attribute: false },
+    songPage: { type: Number, attribute: false },
     query: { type: String, attribute: false },
+    tabFilter: { type: String, attribute: false },
     loading: { type: Boolean, attribute: false },
     error: { type: String, attribute: false },
     modeMenuOpen: { type: Boolean, attribute: false },
@@ -82,6 +97,10 @@ export class MainPage extends SunPanelPageElement {
     timerCustomMinutes: { type: String, attribute: false },
     timerClockValue: { type: String, attribute: false },
     timerError: { type: String, attribute: false },
+    playlistDialog: { type: Object, attribute: false },
+    playlistEditDialog: { type: Object, attribute: false },
+    confirmDialog: { type: Object, attribute: false },
+    toast: { type: String, attribute: false },
   };
 
   constructor() {
@@ -95,7 +114,10 @@ export class MainPage extends SunPanelPageElement {
     this.songs = [];
     this.detail = null;
     this.searchResult = null;
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     this.query = '';
+    this.tabFilter = '';
     this.loading = false;
     this.error = '';
     this.modeMenuOpen = false;
@@ -103,6 +125,11 @@ export class MainPage extends SunPanelPageElement {
     this.timerCustomMinutes = '';
     this.timerClockValue = '';
     this.timerError = '';
+    this.playlistDialog = null;
+    this.playlistEditDialog = null;
+    this.confirmDialog = null;
+    this.toast = '';
+    this._toastTimer = null;
     this._unsubscribe = null;
     this._randomPending = false;
     this._absBooks = [];
@@ -128,7 +155,20 @@ export class MainPage extends SunPanelPageElement {
 
   onInitialized() {
     this._unsubscribe = player.subscribe((snapshot) => {
+      const prevSlot = this.playback?.config?.activeLibrary;
+      const prevRevision = this.playback?.configRevision;
       this.playback = snapshot;
+      const nextSlot = snapshot?.config?.activeLibrary;
+      const nextRevision = snapshot?.configRevision;
+      // 切换音乐库或连接配置变化时，关闭所有弹窗并重新加载当前页，避免把歌曲写错库
+      if (prevSlot && nextSlot && (prevSlot !== nextSlot || prevRevision !== nextRevision)) {
+        this.playlistDialog = null;
+        this.playlistEditDialog = null;
+        this.confirmDialog = null;
+        this.selectedSongs = new Set();
+        this.songPage = 0;
+        this.loadTab(this.tab);
+      }
     });
     player.initPlayer(this.spCtx?.api).then(() => {
       this.loadTab(this.tab);
@@ -148,8 +188,11 @@ export class MainPage extends SunPanelPageElement {
 
   async loadTab(tab) {
     this.tab = tab;
+    this.tabFilter = '';
     this.view = 'browse';
     this.detail = null;
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     this.error = '';
     this.loading = true;
     this.requestUpdate();
@@ -337,9 +380,7 @@ export class MainPage extends SunPanelPageElement {
             <div class="series-group ${group.expanded ? 'open' : ''}">
               <button class="series-head" @click=${() => this._toggleSeries(group.id)}>
                 <div class="series-cover">
-                  ${group.coverArt
-    ? html`<img src=${group.coverArt} alt="" loading="lazy" />`
-    : html`<div class="no-cover">♫</div>`}
+                  ${this._mainCover(group.coverArt)}
                 </div>
                 <div class="series-info">
                   <div class="series-name" title=${group.name}>${group.name}</div>
@@ -358,6 +399,8 @@ export class MainPage extends SunPanelPageElement {
   }
 
   async _search() {
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     if (!this.query.trim()) {
       this.searchResult = null;
       return;
@@ -390,14 +433,98 @@ export class MainPage extends SunPanelPageElement {
     };
   }
 
+  /** 封面候选地址：优先浏览器可达的播放地址，失败时自动回退到服务地址（与卡片一致） */
   _cover(id, size = 200) {
-    if (!id || !this._config()) return '';
+    if (!id || !this._config()) return [];
     // 有声书封面已是直连 URL 或枣红通用封面 data URL
-    if (this._isAbs) return id;
-    return getCoverUrl(this._config(), id, size);
+    if (this._isAbs) return [id];
+    return coverUrlCandidates(this._config(), id, size);
+  }
+
+  /** 封面缺失时统一使用当前媒体库 logo 作为最终占位 */
+  get _logoIcon() {
+    const slot = this.playback.config?.activeLibrary || 'lib1';
+    return BRAND_ICONS[SLOT_BRAND[slot] || 'zmusic'] || BRAND_ICONS.zmusic;
+  }
+
+  _logoPlaceholder(small = false, fallback = false) {
+    const slot = this.playback.config?.activeLibrary || 'lib1';
+    return html`<div class="no-cover lib-${slot} ${small ? 'small' : ''} ${fallback ? 'fallback' : ''}"><img src=${this._logoIcon} alt="" /></div>`;
+  }
+
+  /** 封面直链缺失或全部候选地址加载失败时，以当前音乐库 logo 兜底 */
+  _mainCover(cover, small = false, alt = '') {
+    const candidates = (Array.isArray(cover) ? cover : [cover]).filter(Boolean);
+    const url = candidates[0] || '';
+    return html`
+      ${url
+    ? html`<img src=${url} alt=${alt} @error=${(event) => this._onMainCoverError(event, candidates)} />`
+    : nothing}
+      ${this._logoPlaceholder(small, Boolean(url))}
+    `;
+  }
+
+  _onMainCoverError(event, candidates = []) {
+    const img = event.target;
+    const current = img.getAttribute('src');
+    const idx = candidates.indexOf(current);
+    // 主地址失败时依次尝试备选地址，全部失败再降级为当前音乐库 logo
+    if (idx >= 0 && idx + 1 < candidates.length) {
+      img.src = candidates[idx + 1];
+      return;
+    }
+    img.style.display = 'none';
+    const next = img.nextElementSibling;
+    if (next) next.classList.add('show');
+  }
+
+  /** 右侧搜索框提交：四个卡片页内做本页筛选，搜索页仍走 search3 */
+  _submitSearch() {
+    const q = this.query.trim();
+    if (!q) {
+      this.tabFilter = '';
+      if (this.tab === 'search') this.loadTab('search');
+      return;
+    }
+    if (!this._isAbs && ['newest', 'albums', 'artists', 'playlists'].includes(this.tab)) {
+      this.tabFilter = q;
+      this.selectedSongs = new Set();
+      this.songPage = 0;
+      return;
+    }
+    this.tabFilter = '';
+    this.loadTab('search');
+  }
+
+  _clearTabFilter() {
+    this.tabFilter = '';
+    this.query = '';
+  }
+
+  _filterByTabFilter(items, fields) {
+    const q = (this.tabFilter || '').trim().toLowerCase();
+    if (!q || !Array.isArray(items)) return { items: items || [], active: false };
+    return {
+      items: items.filter((item) => fields.some((field) =>
+        String(item?.[field] || '').toLowerCase().includes(q))),
+      active: true,
+    };
+  }
+
+  _filterBanner(total, matched) {
+    if (!this.tabFilter) return nothing;
+    return html`<div class="filter-banner">
+      <span>${this.t('MAIN_FILTER_INFO')
+    .replace('{keyword}', this.tabFilter)
+    .replace('{matched}', String(matched))
+    .replace('{total}', String(total))}</span>
+      <button class="small" @click=${this._clearTabFilter}>${this.t('MAIN_FILTER_CLEAR')}</button>
+    </div>`;
   }
 
   async openAlbum(id) {
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     this.loading = true;
     this.error = '';
     this.requestUpdate();
@@ -443,6 +570,8 @@ export class MainPage extends SunPanelPageElement {
   }
 
   async openPlaylist(id) {
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     this.loading = true;
     this.error = '';
     this.requestUpdate();
@@ -454,6 +583,9 @@ export class MainPage extends SunPanelPageElement {
         id: playlist.id || id,
         title: playlist.name || this.t('MAIN_SECTION_PLAYLISTS'),
         subtitle: `${playlist.songCount || 0} ${this.t('MAIN_TRACK_COUNT')}`,
+        comment: playlist.comment || '',
+        public: String(playlist.public) === 'true' || playlist.public === true,
+        owner: playlist.owner || '',
         coverArt: null,
         songs: asArray(playlist.entry),
       };
@@ -467,6 +599,8 @@ export class MainPage extends SunPanelPageElement {
   }
 
   async openArtist(id, name) {
+    this.selectedSongs = new Set();
+    this.songPage = 0;
     this.loading = true;
     this.error = '';
     this.requestUpdate();
@@ -515,9 +649,409 @@ export class MainPage extends SunPanelPageElement {
     if (list.length > 0) player.playQueue(list, 0, this._detailMeta());
   }
 
-  _enqueueAll() {
-    const list = this.view === 'detail' && this.detail ? this.detail.songs : this.songs;
-    player.enqueue(list);
+  _currentSongList() {
+    if (this.view === 'detail' && this.detail) return this.detail.songs || [];
+    if (this.tab === 'search' && this.searchResult) return this.searchResult.songs || [];
+    return this.songs || [];
+  }
+
+  _songKey(song) {
+    return player.songKey(song);
+  }
+
+  _queuedSongKeys() {
+    const keys = new Set();
+    for (const song of this.playback.queue || []) keys.add(this._songKey(song));
+    for (const song of this.playback.source?.songs || []) keys.add(this._songKey(song));
+    return keys;
+  }
+
+  _selectAllSongs(songs) {
+    this.selectedSongs = new Set((songs || []).map((song) => this._songKey(song)));
+  }
+
+  _clearSelection() {
+    this.selectedSongs = new Set();
+  }
+
+  _toggleSongSelection(song) {
+    const next = new Set(this.selectedSongs);
+    const key = this._songKey(song);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.selectedSongs = next;
+  }
+
+  /** 全站统一：未加入时点击「+」加入，已加入时点击「✓ 已加入」取消加入 */
+  _toggleQueueSong(song) {
+    player.toggleQueue(song);
+  }
+
+  /** 批量操作先做交互确认，确认时基于最新勾选/队列状态再次核对，避免跨页误操作 */
+  _askBatchConfirm(messageKey, count, action) {
+    this.confirmDialog = {
+      kind: 'batch',
+      title: this.t('MAIN_BATCH_CONFIRM_TITLE'),
+      message: this.t(messageKey).replace('{count}', String(count)),
+      action,
+      submitting: false,
+      error: '',
+    };
+  }
+
+  _addSelectedSongs(songs) {
+    const list = songs || [];
+    const queued = this._queuedSongKeys();
+    const picked = list.filter(
+      (song) => this.selectedSongs.has(this._songKey(song)) && !queued.has(this._songKey(song)),
+    );
+    if (picked.length === 0) return;
+    this._askBatchConfirm('MAIN_BATCH_ADD_MSG', picked.length, () => {
+      const current = this._queuedSongKeys();
+      const fresh = list.filter(
+        (song) => this.selectedSongs.has(this._songKey(song)) && !current.has(this._songKey(song)),
+      );
+      if (fresh.length) player.enqueue(fresh);
+    });
+  }
+
+  _removeSelectedSongs(songs) {
+    const list = songs || [];
+    const queued = this._queuedSongKeys();
+    const picked = list.filter(
+      (song) => this.selectedSongs.has(this._songKey(song)) && queued.has(this._songKey(song)),
+    );
+    if (picked.length === 0) return;
+    this._askBatchConfirm('MAIN_BATCH_REMOVE_MSG', picked.length, () => {
+      const current = this._queuedSongKeys();
+      const fresh = list.filter(
+        (song) => this.selectedSongs.has(this._songKey(song)) && current.has(this._songKey(song)),
+      );
+      if (fresh.length) player.dequeue(fresh);
+    });
+  }
+
+  _addAllSongs(songs) {
+    const list = songs || [];
+    const queued = this._queuedSongKeys();
+    const pending = list.filter((song) => !queued.has(this._songKey(song)));
+    if (pending.length === 0) return;
+    this._askBatchConfirm('MAIN_ALL_ADD_MSG', pending.length, () => {
+      const current = this._queuedSongKeys();
+      const fresh = list.filter((song) => !current.has(this._songKey(song)));
+      if (fresh.length) player.enqueue(fresh);
+    });
+  }
+
+  _removeAllSongs(songs) {
+    const list = songs || [];
+    const queued = this._queuedSongKeys();
+    const added = list.filter((song) => queued.has(this._songKey(song)));
+    if (added.length === 0) return;
+    this._askBatchConfirm('MAIN_ALL_REMOVE_MSG', added.length, () => {
+      const current = this._queuedSongKeys();
+      const fresh = list.filter((song) => current.has(this._songKey(song)));
+      if (fresh.length) player.dequeue(fresh);
+    });
+  }
+
+  get _isPlaylistDetail() {
+    return this.view === 'detail' && this.detail?.kind === 'playlist';
+  }
+
+  _libraryLabel() {
+    const slot = this.playback?.config?.activeLibrary || 'lib1';
+    const num = slot === 'lib3' ? 3 : Number(slot.replace('lib', '')) || 1;
+    return this.t('MAIN_LIBRARY_LABEL').replace('{slot}', String(num));
+  }
+
+  _toast(message) {
+    this.toast = message;
+    const timer = this.spCtx?.api?.timer;
+    if (this._toastTimer && timer?.clearTimeout) timer.clearTimeout(this._toastTimer);
+    if (timer?.setTimeout) {
+      this._toastTimer = timer.setTimeout(() => {
+        this.toast = '';
+        this._toastTimer = null;
+      }, 2800);
+    }
+  }
+
+  _playlistPublicLabel(playlist) {
+    const raw = playlist?.public !== undefined ? playlist.public : playlist?.isPublic;
+    const isPublic = String(raw) === 'true' || raw === true;
+    return this.t(isPublic ? 'MAIN_PLAYLIST_PUBLIC_SHORT' : 'MAIN_PLAYLIST_PRIVATE_SHORT');
+  }
+
+  async _refreshPlaylists() {
+    try {
+      const result = await this._call('getPlaylists');
+      this.playlists = asArray(result.playlists?.playlist);
+    } catch {
+      // 刷新失败不覆盖当前页面内容，操作错误由调用方展示
+    }
+  }
+
+  /* ---------------- 歌单管理：新建 / 编辑 / 删除 ---------------- */
+
+  _openCreatePlaylist() {
+    if (this._isAbs) return;
+    this.playlistEditDialog = {
+      mode: 'create',
+      id: null,
+      name: '',
+      comment: '',
+      isPublic: false,
+      submitting: false,
+      error: '',
+    };
+  }
+
+  _openEditPlaylist(playlist) {
+    if (this._isAbs) return;
+    this.playlistEditDialog = {
+      mode: 'edit',
+      id: playlist.id,
+      name: playlist.name || playlist.title || '',
+      comment: playlist.comment || '',
+      isPublic: String(playlist.public !== undefined ? playlist.public : playlist.isPublic) === 'true'
+        || playlist.public === true || playlist.isPublic === true,
+      submitting: false,
+      error: '',
+    };
+  }
+
+  async _submitPlaylistEdit() {
+    const form = this.playlistEditDialog;
+    if (!form || form.submitting) return;
+    const name = (form.name || '').trim();
+    if (!name) {
+      this.playlistEditDialog = { ...form, error: this.t('MAIN_PLAYLIST_EMPTY_NAME') };
+      return;
+    }
+    this.playlistEditDialog = { ...form, submitting: true, error: '' };
+    try {
+      const api = this.spCtx.api;
+      const config = this._config();
+      if (form.mode === 'create') {
+        const res = await subsonicCreatePlaylist(api, config, { name });
+        const createdId = res?.playlist?.id || null;
+        // 官方 createPlaylist 仅支持 name / songId，备注与公开性用 updatePlaylist 补齐
+        if (createdId && (form.comment.trim() || form.isPublic)) {
+          await subsonicUpdatePlaylist(api, config, {
+            playlistId: createdId,
+            comment: form.comment.trim(),
+            isPublic: form.isPublic,
+          });
+        }
+        this.playlistEditDialog = null;
+        await this._refreshPlaylists();
+        this._toast(this.t('MAIN_PLAYLIST_CREATED'));
+        if (createdId) await this.openPlaylist(createdId);
+      } else {
+        await subsonicUpdatePlaylist(api, config, {
+          playlistId: form.id,
+          name,
+          comment: form.comment.trim(),
+          isPublic: form.isPublic,
+        });
+        this.playlistEditDialog = null;
+        await this._refreshPlaylists();
+        if (this._isPlaylistDetail && this.detail.id === form.id) {
+          this.detail = {
+            ...this.detail,
+            title: name,
+            comment: form.comment.trim(),
+            public: form.isPublic,
+          };
+        }
+        this._toast(this.t('MAIN_PLAYLIST_UPDATED'));
+      }
+    } catch (error) {
+      this.playlistEditDialog = {
+        ...this.playlistEditDialog,
+        submitting: false,
+        error: `${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`,
+      };
+    }
+  }
+
+  _confirmDeletePlaylist(playlist) {
+    if (this._isAbs) return;
+    this.confirmDialog = {
+      kind: 'deletePlaylist',
+      playlist,
+      message: this.t('MAIN_PLAYLIST_DELETE_CONFIRM').replace('{name}', playlist.name || playlist.title || ''),
+      submitting: false,
+      error: '',
+    };
+  }
+
+  async _submitConfirm() {
+    const dlg = this.confirmDialog;
+    if (!dlg || dlg.submitting) return;
+    if (dlg.kind === 'batch') {
+      this.confirmDialog = null;
+      await dlg.action?.();
+      return;
+    }
+    if (dlg.kind !== 'deletePlaylist') return;
+    this.confirmDialog = { ...dlg, submitting: true, error: '' };
+    try {
+      await subsonicDeletePlaylist(this.spCtx.api, this._config(), dlg.playlist.id);
+      this.confirmDialog = null;
+      if (this._isPlaylistDetail && this.detail.id === dlg.playlist.id) {
+        this.detail = null;
+        this.view = 'browse';
+        this.tab = 'playlists';
+      }
+      await this._refreshPlaylists();
+      this._toast(this.t('MAIN_PLAYLIST_DELETED'));
+    } catch (error) {
+      this.confirmDialog = {
+        ...this.confirmDialog,
+        submitting: false,
+        error: `${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`,
+      };
+    }
+  }
+
+  /* ---------------- 任意页面：加入歌单 / 仅加入队列 ---------------- */
+
+  _openAddToPlaylist(songs) {
+    if (this._isAbs || !this._config()?.apiBase) return;
+    const list = (songs || []).filter((song) => song && song.id);
+    if (list.length === 0) return;
+    this.playlistDialog = {
+      songs: list,
+      selectedIds: new Set(),
+      newName: '',
+      newComment: '',
+      newPublic: false,
+      submitting: false,
+      error: '',
+    };
+    // 从搜索/专辑等页面直接打开时可能尚未加载歌单列表，按需拉取当前库的歌单
+    if (this.playlists.length === 0) this._refreshPlaylists();
+  }
+
+  _toggleDialogPlaylist(id) {
+    const dlg = this.playlistDialog;
+    if (!dlg) return;
+    const next = new Set(dlg.selectedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    this.playlistDialog = { ...dlg, selectedIds: next, error: '' };
+  }
+
+  /** 不加歌单，仅把歌曲加入当前播放队列 */
+  _onlyQueueFromDialog() {
+    const dlg = this.playlistDialog;
+    if (!dlg || dlg.submitting) return;
+    this.playlistDialog = null;
+    const queued = this._queuedSongKeys();
+    const pending = dlg.songs.filter((song) => !queued.has(this._songKey(song)));
+    if (pending.length) player.enqueue(pending);
+    this._toast(`${this.t('MAIN_ADD_QUEUE')} ${pending.length} ${this.t('MAIN_TRACK_COUNT')}`);
+  }
+
+  async _submitAddToPlaylist() {
+    const dlg = this.playlistDialog;
+    if (!dlg || dlg.submitting) return;
+    const newName = (dlg.newName || '').trim();
+    if (dlg.selectedIds.size === 0 && !newName) {
+      this.playlistDialog = { ...dlg, error: this.t('MAIN_PLAYLIST_SELECT_HINT') };
+      return;
+    }
+    const songIds = dlg.songs.map((song) => song.id).filter(Boolean);
+    this.playlistDialog = { ...dlg, submitting: true, error: '' };
+    try {
+      const api = this.spCtx.api;
+      const config = this._config();
+      let addedTo = 0;
+      let created = false;
+      for (const id of dlg.selectedIds) {
+        // 按官方 updatePlaylist 增量加歌；先核对已有条目，避免重复写入
+        const detail = await this._call('getPlaylist', { id });
+        const existing = new Set(asArray(detail.playlist?.entry).map((entry) => String(entry.id)));
+        const toAdd = songIds.filter((songId) => !existing.has(String(songId)));
+        if (toAdd.length) {
+          await subsonicUpdatePlaylist(api, config, { playlistId: id, songIdsToAdd: toAdd });
+        }
+        addedTo += 1;
+      }
+      if (newName) {
+        const res = await subsonicCreatePlaylist(api, config, { name: newName, songIds });
+        const createdId = res?.playlist?.id || null;
+        if (createdId && (dlg.newComment.trim() || dlg.newPublic)) {
+          await subsonicUpdatePlaylist(api, config, {
+            playlistId: createdId,
+            comment: dlg.newComment.trim(),
+            isPublic: dlg.newPublic,
+          });
+        }
+        created = true;
+      }
+      this.playlistDialog = null;
+      await this._refreshPlaylists();
+      if (this._isPlaylistDetail) await this.openPlaylist(this.detail.id);
+      const suffix = addedTo + (created ? 1 : 0);
+      this._toast(`${this.t('MAIN_PLAYLIST_SAVED')} (${suffix})`);
+    } catch (error) {
+      this.playlistDialog = {
+        ...this.playlistDialog,
+        submitting: false,
+        error: `${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`,
+      };
+    }
+  }
+
+  /* ---------------- 歌单详情：从歌单移除歌曲 ---------------- */
+
+  async _removeSongFromPlaylist(_song, index) {
+    if (!this._isPlaylistDetail) return;
+    try {
+      await subsonicUpdatePlaylist(this.spCtx.api, this._config(), {
+        playlistId: this.detail.id,
+        songIndexesToRemove: [index],
+      });
+      this.selectedSongs = new Set();
+      this.songPage = 0;
+      await this.openPlaylist(this.detail.id);
+      await this._refreshPlaylists();
+      this._toast(this.t('MAIN_PLAYLIST_REMOVED'));
+    } catch (error) {
+      this._toast(`${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`);
+    }
+  }
+
+  _removeSelectedFromPlaylist() {
+    if (!this._isPlaylistDetail) return;
+    const indexes = [];
+    (this.detail.songs || []).forEach((song, index) => {
+      if (this.selectedSongs.has(this._songKey(song))) indexes.push(index);
+    });
+    if (indexes.length === 0) return;
+    this._askBatchConfirm('MAIN_BATCH_PLAYLIST_REMOVE_MSG', indexes.length, async () => {
+      try {
+        const fresh = [];
+        (this.detail.songs || []).forEach((song, index) => {
+          if (this.selectedSongs.has(this._songKey(song))) fresh.push(index);
+        });
+        if (fresh.length === 0) return;
+        await subsonicUpdatePlaylist(this.spCtx.api, this._config(), {
+          playlistId: this.detail.id,
+          songIndexesToRemove: fresh,
+        });
+        this.selectedSongs = new Set();
+        this.songPage = 0;
+        await this.openPlaylist(this.detail.id);
+        await this._refreshPlaylists();
+        this._toast(this.t('MAIN_PLAYLIST_REMOVED'));
+      } catch (error) {
+        this._toast(`${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`);
+      }
+    });
   }
 
   _openSettings() {
@@ -553,9 +1087,7 @@ export class MainPage extends SunPanelPageElement {
     return html`
             <button class="album-card" @click=${() => this.openAlbum(album.id)}>
               <div class="album-cover">
-                ${cover
-    ? html`<img src=${cover} alt="" loading="lazy" />`
-    : html`<div class="no-cover">♫</div>`}
+                ${this._mainCover(cover)}
               </div>
               <div class="album-name" title=${album.name || ''}>${album.name || '-'}</div>
               <div class="album-meta" title=${album.artist || ''}>
@@ -590,15 +1122,129 @@ export class MainPage extends SunPanelPageElement {
     `;
   }
 
+  /** 当前歌曲列表的分页信息（超一页才翻页，序号仍按全量位置显示） */
+  _songPageInfo(songs) {
+    const total = (songs || []).length;
+    const totalPages = Math.max(1, Math.ceil(total / MAIN_PAGE_SIZE));
+    const page = Math.min(Math.max(0, this.songPage || 0), totalPages - 1);
+    const start = page * MAIN_PAGE_SIZE;
+    return {
+      page,
+      totalPages,
+      start,
+      visible: (songs || []).slice(start, start + MAIN_PAGE_SIZE),
+      total,
+    };
+  }
+
+  _setSongPage(page) {
+    this.songPage = Math.max(0, page);
+  }
+
+  _trackPageBar(info) {
+    const first = info.page === 0;
+    const last = info.page >= info.totalPages - 1;
+    const text = this.t('MAIN_PAGE_INFO')
+      .replace('{count}', String(info.total))
+      .replace('{page}', String(info.page + 1))
+      .replace('{total}', String(info.totalPages))
+      .replace('{from}', String(info.start + 1))
+      .replace('{to}', String(info.start + info.visible.length));
+    return html`
+      <div class="track-page-bar">
+        <button class="page-btn" title=${this.t('WIDGET_PAGE_FIRST')} ?disabled=${first} @click=${() => this._setSongPage(0)}>«</button>
+        <button class="page-btn" title=${this.t('WIDGET_PAGE_PREV')} ?disabled=${first} @click=${() => this._setSongPage(info.page - 1)}>‹</button>
+        <span class="page-info" title=${text}>${text}</span>
+        <button class="page-btn" title=${this.t('WIDGET_PAGE_NEXT')} ?disabled=${last} @click=${() => this._setSongPage(info.page + 1)}>›</button>
+        <button class="page-btn" title=${this.t('WIDGET_PAGE_LAST')} ?disabled=${last} @click=${() => this._setSongPage(info.totalPages - 1)}>»</button>
+      </div>
+    `;
+  }
+
+  /** 所有歌曲列表共用的批量选择/加入队列/加入歌单工具条 */
+  _selectionToolbar(songs, options = {}) {
+    const list = songs || [];
+    const pageInfo = this._songPageInfo(list);
+    const queued = this._queuedSongKeys();
+    const selected = this.selectedSongs;
+    const inList = list.filter((song) => selected.has(this._songKey(song)));
+    const inPage = pageInfo.visible.filter((song) => selected.has(this._songKey(song)));
+    const pending = inList.filter((song) => !queued.has(this._songKey(song)));
+    const removable = inList.filter((song) => queued.has(this._songKey(song)));
+    const addedCount = list.filter((song) => queued.has(this._songKey(song))).length;
+    const inPlaylist = Boolean(options.inPlaylist);
+    return html`
+      <div class="search-select-bar">
+        <button
+          class="small"
+          ?disabled=${pageInfo.visible.length === 0 || inPage.length === pageInfo.visible.length}
+          @click=${() => this._selectAllSongs(pageInfo.visible)}
+        >${this.t('MAIN_SELECT_ALL')}</button>
+        <button
+          class="small"
+          ?disabled=${inList.length === 0}
+          @click=${this._clearSelection}
+        >${this.t('MAIN_CLEAR_SELECTION')}</button>
+        <button
+          class="primary small"
+          ?disabled=${pending.length === 0}
+          @click=${() => this._addSelectedSongs(list)}
+        >${this.t('MAIN_ADD_SELECTED')}${pending.length ? ` (${pending.length})` : ''}</button>
+        <button
+          class="small"
+          ?disabled=${removable.length === 0}
+          @click=${() => this._removeSelectedSongs(list)}
+        >${this.t('MAIN_REMOVE_SELECTED')}${removable.length ? ` (${removable.length})` : ''}</button>
+        ${this._isAbs
+    ? nothing
+    : html`<button
+              class="small pl-btn"
+              ?disabled=${inList.length === 0}
+              @click=${() => this._openAddToPlaylist(inList)}
+            >${this.t('MAIN_ADD_SELECTED_TO_PLAYLIST')}${inList.length ? ` (${inList.length})` : ''}</button>`}
+        ${inPlaylist
+    ? html`<button
+              class="small danger"
+              ?disabled=${inList.length === 0}
+              @click=${this._removeSelectedFromPlaylist}
+            >${this.t('MAIN_REMOVE_SELECTED_FROM_PLAYLIST')}${inList.length ? ` (${inList.length})` : ''}</button>`
+    : nothing}
+        <span class="search-select-status">
+          ${this.t('MAIN_SELECTED')} ${inList.length} ${this.t('MAIN_TRACK_COUNT')}${inList.length - inPage.length > 0 ? ` ${this.t('MAIN_SELECTED_OTHER_PAGES').replace('{count}', String(inList.length - inPage.length))}` : ''} ·
+          ${this.t('MAIN_QUEUED')} ${addedCount} ${this.t('MAIN_TRACK_COUNT')} ·
+          ${this.t('MAIN_TOTAL')} ${list.length} ${this.t('MAIN_TRACK_COUNT')}
+        </span>
+      </div>
+    `;
+  }
+
   _trackList(songs, options = {}) {
     if (!songs || songs.length === 0) {
       return options.allowEmpty ? nothing : html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
     }
+    const queued = options.markQueued === false ? null : this._queuedSongKeys();
+    const selectable = options.selectable !== false;
+    const inPlaylist = Boolean(options.inPlaylist);
+    const pageInfo = this._songPageInfo(songs);
     return html`
       <div class="track-list">
-        ${songs.map(
-    (song, index) => html`
-            <div class="track-row">
+        ${pageInfo.visible.map(
+    (song, localIndex) => {
+      const index = pageInfo.start + localIndex;
+      const key = this._songKey(song);
+      const isQueued = queued ? queued.has(key) : false;
+      const isSelected = selectable ? this.selectedSongs.has(key) : false;
+      return html`
+            <div class="track-row ${selectable ? 'selectable' : ''} ${isQueued ? 'queued' : ''}">
+              ${selectable
+    ? html`<button
+                  class="track-check ${isSelected ? 'checked' : ''}"
+                  role="checkbox"
+                  aria-checked=${String(isSelected)}
+                  title=${this.t('MAIN_SELECT_SONG')}
+                  @click=${() => this._toggleSongSelection(song)}
+                >${isSelected ? '✓' : ''}</button>`
+    : nothing}
               <span class="track-index">${index + 1}</span>
               <button
                 class="track-main"
@@ -609,14 +1255,174 @@ export class MainPage extends SunPanelPageElement {
                 <span class="track-sub">${song.artist || '-'}${song.album ? ` · ${song.album}` : ''}</span>
               </button>
               <span class="track-duration">${formatDuration(song.duration)}</span>
-              <button class="row-btn" title=${this.t('MAIN_ADD_QUEUE')} @click=${() => player.enqueue([song])}>
-                +
-              </button>
+              ${this._isAbs
+    ? nothing
+    : html`<button
+                  class="row-btn pl"
+                  title=${this.t('MAIN_ADD_TO_PLAYLIST')}
+                  @click=${() => this._openAddToPlaylist([song])}
+                >${this.t('MAIN_ADD_TO_PLAYLIST')}</button>`}
+              ${inPlaylist
+    ? html`<button
+                  class="row-btn danger"
+                  title=${this.t('MAIN_REMOVE_FROM_PLAYLIST')}
+                  @click=${() => this._removeSongFromPlaylist(song, index)}
+                >×</button>`
+    : nothing}
+              <button
+                class="row-btn ${isQueued ? 'added' : ''}"
+                title=${isQueued ? this.t('MAIN_CLICK_TO_REMOVE') : this.t('MAIN_ADD_QUEUE')}
+                @click=${() => this._toggleQueueSong(song)}
+              >${isQueued ? `✓ ${this.t('MAIN_QUEUED')}` : '+'}</button>
             </div>
-          `,
+          `;
+    },
   )}
       </div>
+      ${this._trackPageBar(pageInfo)}
     `;
+  }
+
+  _modals() {
+    const dlg = this.playlistDialog;
+    const edit = this.playlistEditDialog;
+    const confirm = this.confirmDialog;
+    if (dlg) {
+      const currentIds = this._isPlaylistDetail
+        ? new Set((this.detail.songs || []).map((song) => String(song.id)))
+        : new Set();
+      return html`
+        <div class="modal-mask" @click=${() => { if (!dlg.submitting) this.playlistDialog = null; }}>
+          <div class="modal" @click=${(event) => event.stopPropagation()}>
+            <div class="modal-title">
+              ${this.t('MAIN_PLAYLIST_DIALOG_TITLE')}
+              <span class="modal-sub">(${dlg.songs.length} ${this.t('MAIN_TRACK_COUNT')} · ${this._libraryLabel()})</span>
+            </div>
+            <div class="modal-hint">${this.t('MAIN_PLAYLIST_DIALOG_HINT')}</div>
+            <div class="modal-section-label">${this.t('MAIN_PLAYLIST_EXISTING')}</div>
+            <div class="modal-list">
+              ${this.playlists.length === 0
+    ? html`<div class="modal-empty">${this.t('MAIN_EMPTY')}</div>`
+    : this.playlists.map(
+      (playlist) => {
+        const checked = dlg.selectedIds.has(playlist.id);
+        const allIn = currentIds.size > 0
+              && dlg.songs.every((song) => currentIds.has(String(song.id)));
+        return html`
+                  <button
+                    class="modal-pick ${checked ? 'checked' : ''}"
+                    @click=${() => this._toggleDialogPlaylist(playlist.id)}
+                  >
+                    <span class="pick-check">${checked ? '✓' : ''}</span>
+                    <span class="pick-name">${playlist.name || '-'}</span>
+                    ${allIn ? html`<span class="pick-tag">${this.t('MAIN_PLAYLIST_ALREADY_IN')}</span>` : nothing}
+                    <span class="pick-meta">${playlist.songCount || 0} ${this.t('MAIN_TRACK_COUNT')} · ${this._playlistPublicLabel(playlist)}</span>
+                  </button>
+                `;
+      },
+    )}
+            </div>
+            <div class="modal-divider"></div>
+            <div class="modal-section-label">${this.t('MAIN_PLAYLIST_NEW_OPTION')}</div>
+            <input
+              type="text"
+              placeholder=${this.t('MAIN_PLAYLIST_NAME')}
+              .value=${dlg.newName}
+              @input=${(event) => {
+    this.playlistDialog = { ...this.playlistDialog, newName: event.target.value, error: '' };
+  }}
+            />
+            <input
+              type="text"
+              placeholder=${this.t('MAIN_PLAYLIST_COMMENT')}
+              .value=${dlg.newComment}
+              @input=${(event) => {
+    this.playlistDialog = { ...this.playlistDialog, newComment: event.target.value };
+  }}
+            />
+            <label class="modal-check">
+              <input
+                type="checkbox"
+                .checked=${dlg.newPublic}
+                @change=${(event) => {
+    this.playlistDialog = { ...this.playlistDialog, newPublic: event.target.checked };
+  }}
+              />
+              ${this.t('MAIN_PLAYLIST_PUBLIC')}
+            </label>
+            ${dlg.error ? html`<div class="modal-error">${dlg.error}</div>` : nothing}
+            <div class="modal-actions">
+              <button ?disabled=${dlg.submitting} @click=${this._onlyQueueFromDialog}>${this.t('MAIN_PLAYLIST_ONLY_QUEUE')}</button>
+              <button ?disabled=${dlg.submitting} @click=${() => { this.playlistDialog = null; }}>${this.t('MAIN_CANCEL')}</button>
+              <button class="primary" ?disabled=${dlg.submitting} @click=${this._submitAddToPlaylist}>${this.t('MAIN_PLAYLIST_SAVE')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (edit) {
+      return html`
+        <div class="modal-mask" @click=${() => { if (!edit.submitting) this.playlistEditDialog = null; }}>
+          <div class="modal" @click=${(event) => event.stopPropagation()}>
+            <div class="modal-title">
+              ${this.t(edit.mode === 'create' ? 'MAIN_CREATE_PLAYLIST' : 'MAIN_EDIT_PLAYLIST')}
+              <span class="modal-sub">(${this._libraryLabel()})</span>
+            </div>
+            <input
+              type="text"
+              placeholder=${this.t('MAIN_PLAYLIST_NAME')}
+              .value=${edit.name}
+              @input=${(event) => {
+    this.playlistEditDialog = { ...this.playlistEditDialog, name: event.target.value, error: '' };
+  }}
+            />
+            <input
+              type="text"
+              placeholder=${this.t('MAIN_PLAYLIST_COMMENT')}
+              .value=${edit.comment}
+              @input=${(event) => {
+    this.playlistEditDialog = { ...this.playlistEditDialog, comment: event.target.value };
+  }}
+            />
+            <label class="modal-check">
+              <input
+                type="checkbox"
+                .checked=${edit.isPublic}
+                @change=${(event) => {
+    this.playlistEditDialog = { ...this.playlistEditDialog, isPublic: event.target.checked };
+  }}
+              />
+              ${this.t('MAIN_PLAYLIST_PUBLIC')}
+            </label>
+            ${edit.error ? html`<div class="modal-error">${edit.error}</div>` : nothing}
+            <div class="modal-actions">
+              <button ?disabled=${edit.submitting} @click=${() => { this.playlistEditDialog = null; }}>${this.t('MAIN_CANCEL')}</button>
+              <button class="primary" ?disabled=${edit.submitting} @click=${this._submitPlaylistEdit}>${this.t('MAIN_CONFIRM')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (confirm) {
+      return html`
+        <div class="modal-mask" @click=${() => { if (!confirm.submitting) this.confirmDialog = null; }}>
+          <div class="modal compact" @click=${(event) => event.stopPropagation()}>
+            <div class="modal-title">${confirm.title || this.t('MAIN_DELETE_PLAYLIST')}</div>
+            <div class="modal-hint">${confirm.message}</div>
+            ${confirm.error ? html`<div class="modal-error">${confirm.error}</div>` : nothing}
+            <div class="modal-actions">
+              <button ?disabled=${confirm.submitting} @click=${() => { this.confirmDialog = null; }}>${this.t('MAIN_CANCEL')}</button>
+              <button
+                class=${confirm.kind === 'deletePlaylist' ? 'danger' : 'primary'}
+                ?disabled=${confirm.submitting}
+                @click=${this._submitConfirm}
+              >${this.t('MAIN_CONFIRM')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    return nothing;
   }
 
   _renderContent() {
@@ -642,44 +1448,87 @@ export class MainPage extends SunPanelPageElement {
 
     if (this.view === 'detail') {
       const detail = this.detail || {};
+      const list = detail.songs || [];
+      const queued = this._queuedSongKeys();
+      const pendingCount = list.filter((song) => !queued.has(this._songKey(song))).length;
+      const queuedCount = list.length - pendingCount;
+      const isPlaylist = detail.kind === 'playlist';
+      const metaParts = [detail.subtitle];
+      if (isPlaylist) {
+        metaParts.push(this._playlistPublicLabel(detail));
+        if (detail.comment) metaParts.push(detail.comment);
+      }
       return html`
         <div class="detail-header">
           <button class="back" @click=${() => this.loadTab(this.tab)}>←</button>
           <div class="detail-cover">
-            ${detail.coverArt
-    ? html`<img src=${this._cover(detail.coverArt, 240)} alt="" />`
-    : html`<div class="no-cover">♫</div>`}
+            ${this._mainCover(detail.coverArt ? this._cover(detail.coverArt, 240) : '')}
           </div>
           <div class="detail-title">
             <h2>${detail.title || ''}</h2>
-            <div class="album-meta">${detail.subtitle || ''}</div>
+            <div class="album-meta" title=${metaParts.filter(Boolean).join(' · ')}>${metaParts.filter(Boolean).join(' · ')}</div>
           </div>
           <div class="detail-actions">
             <button class="primary small" @click=${this._playAll}>${this._t('MAIN_PLAY_ALL')}</button>
-            <button class="small" @click=${this._enqueueAll}>${this.t('MAIN_ADD_QUEUE')}</button>
+            <button class="small" ?disabled=${pendingCount === 0} @click=${() => this._addAllSongs(list)}>${this.t('MAIN_ADD_ALL')}</button>
+            <button class="small" ?disabled=${queuedCount === 0} @click=${() => this._removeAllSongs(list)}>${this.t('MAIN_REMOVE_ALL')}</button>
+            ${isPlaylist
+    ? html`<button class="small" @click=${() => this._openEditPlaylist(detail)}>${this.t('MAIN_EDIT_PLAYLIST')}</button>
+                <button class="small danger" @click=${() => this._confirmDeletePlaylist(detail)}>${this.t('MAIN_DELETE_PLAYLIST')}</button>`
+    : this._isAbs
+      ? nothing
+      : html`<button class="small" @click=${() => this._openAddToPlaylist(list)}>${this.t('MAIN_ADD_TO_PLAYLIST')}</button>`}
           </div>
         </div>
-        ${this._trackList(detail.songs)}
+        ${this._selectionToolbar(list, { inPlaylist: isPlaylist })}
+        ${this._trackList(list, { inPlaylist: isPlaylist })}
       `;
     }
 
     if (this._isAbs && this.tab === 'series') return this._seriesGroups();
-    if (['newest', 'albums', 'series', 'favorites'].includes(this.tab)) return this._albumGrid(this.albums);
-    if (this.tab === 'artists') return this._artistGrid(this.artists);
-    if (this.tab === 'playlists') {
-      if (this.playlists.length === 0) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+    if (['newest', 'albums', 'series', 'favorites'].includes(this.tab)) {
+      const { items, active } = this._filterByTabFilter(this.albums, ['name', 'artist']);
       return html`
-        <div class="playlist-grid">
-          ${this.playlists.map(
-    (playlist) => html`
-              <button class="playlist-card" @click=${() => this.openPlaylist(playlist.id)}>
-                <span class="playlist-icon">♫</span>
-                <span class="playlist-name">${playlist.name || '-'}</span>
-                <span class="album-meta">${playlist.songCount || 0} ${this.t('MAIN_TRACK_COUNT')}</span>
-              </button>
-            `,
-  )}
+        ${active ? this._filterBanner(this.albums.length, items.length) : nothing}
+        ${this._albumGrid(items)}
+      `;
+    }
+    if (this.tab === 'artists') {
+      const { items, active } = this._filterByTabFilter(this.artists, ['name']);
+      return html`
+        ${active ? this._filterBanner(this.artists.length, items.length) : nothing}
+        ${this._artistGrid(items)}
+      `;
+    }
+    if (this.tab === 'playlists') {
+      const { items, active } = this._filterByTabFilter(this.playlists, ['name', 'comment']);
+      return html`
+        ${active ? this._filterBanner(this.playlists.length, items.length) : nothing}
+        <div class="playlist-toolbar">
+          <span class="playlist-toolbar-label">${this._libraryLabel()} · ${items.length} ${this.t('MAIN_SECTION_PLAYLISTS')}</span>
+          <button class="primary small" @click=${this._openCreatePlaylist}>+ ${this.t('MAIN_CREATE_PLAYLIST')}</button>
         </div>
+        ${items.length === 0
+    ? html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`
+    : html`<div class="playlist-grid">
+              ${items.map(
+    (playlist) => html`
+                <div class="playlist-card">
+                  <button class="playlist-open" title=${playlist.name || ''} @click=${() => this.openPlaylist(playlist.id)}>
+                    <span class="playlist-icon">♫</span>
+                    <span class="playlist-meta">
+                      <span class="playlist-name">${playlist.name || '-'}</span>
+                      <span class="album-meta">${playlist.songCount || 0} ${this.t('MAIN_TRACK_COUNT')} · ${this._playlistPublicLabel(playlist)}</span>
+                    </span>
+                  </button>
+                  <div class="playlist-card-actions">
+                    <button class="icon-btn" title=${this.t('MAIN_EDIT_PLAYLIST')} @click=${() => this._openEditPlaylist(playlist)}>✎</button>
+                    <button class="icon-btn danger" title=${this.t('MAIN_DELETE_PLAYLIST')} @click=${() => this._confirmDeletePlaylist(playlist)}>×</button>
+                  </div>
+                </div>
+              `,
+  )}
+            </div>`}
       `;
     }
     if (this.tab === 'search') {
@@ -692,7 +1541,9 @@ export class MainPage extends SunPanelPageElement {
     ? html`<h3>${this.t('MAIN_SECTION_ARTISTS')}</h3>${this._artistGrid(this.searchResult.artists)}`
     : nothing}
         ${this.searchResult.songs.length
-    ? html`<h3>${this._t('MAIN_SECTION_TRACKS')}</h3>${this._trackList(this.searchResult.songs)}`
+    ? html`<h3>${this._t('MAIN_SECTION_TRACKS')}</h3>
+        ${this._selectionToolbar(this.searchResult.songs)}
+        ${this._trackList(this.searchResult.songs)}`
     : nothing}
         ${this.searchResult.albums.length + this.searchResult.artists.length + this.searchResult.songs.length === 0
     ? html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`
@@ -856,14 +1707,14 @@ export class MainPage extends SunPanelPageElement {
 
   _playerBar() {
     const song = this.playback.index >= 0 ? this.playback.queue[this.playback.index] : null;
-    const cover = player.currentCoverUrl(120);
+    const cover = player.currentCoverCandidates(120);
     const duration = this.playback.duration || (song ? song.duration : 0) || 0;
     const mode = this.playback.mode || 'sequence';
     const abs = this._isAbs;
     return html`
       <div class="player-bar">
         <div class="player-song">
-          ${cover ? html`<img src=${cover} alt="" />` : html`<div class="no-cover small">♫</div>`}
+          ${this._mainCover(cover, true)}
           <div class="player-info">
             <div class="track-title">${abs && song?.abs ? song.abs.bookTitle : song?.title || this.t('WIDGET_NO_SONG')}</div>
             <div class="track-sub">${abs && song?.abs
@@ -1124,8 +1975,7 @@ export class MainPage extends SunPanelPageElement {
             gap: 14px;
           }
           .album-card,
-          .artist-card,
-          .playlist-card {
+          .artist-card {
             border: none;
             border-radius: 10px;
             text-align: left;
@@ -1140,8 +1990,7 @@ export class MainPage extends SunPanelPageElement {
             background: transparent;
             padding: 2px;
           }
-          .artist-card,
-          .playlist-card {
+          .artist-card {
             background: var(--panel);
             padding: 10px;
             -webkit-backdrop-filter: blur(10px);
@@ -1166,15 +2015,30 @@ export class MainPage extends SunPanelPageElement {
             display: flex;
             align-items: center;
             justify-content: center;
-            font-size: 28px;
-            color: #60a5fa;
+            overflow: hidden;
+            background: #1b1530;
+          }
+          .no-cover img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+          }
+          .no-cover.lib-lib1 img {
+            object-fit: cover;
+            transform: scale(1.3);
           }
           .no-cover.small {
             width: 44px;
             height: 44px;
             border-radius: 6px;
-            font-size: 18px;
             flex-shrink: 0;
+          }
+          .no-cover.fallback {
+            display: none;
+          }
+          .no-cover.fallback.show {
+            display: flex;
           }
           .album-name {
             font-size: 13px;
@@ -1286,15 +2150,97 @@ export class MainPage extends SunPanelPageElement {
             font-size: 34px;
             font-weight: 700;
           }
+          .filter-banner {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+            padding: 8px 12px;
+            border-radius: 8px;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            font-size: 12px;
+            color: var(--muted);
+          }
+          .playlist-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+          }
+          .playlist-toolbar-label {
+            font-size: 12px;
+            color: var(--muted);
+          }
           .playlist-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
             gap: 12px;
           }
           .playlist-card {
-            flex-direction: row;
+            display: flex;
+            align-items: center;
+            background: var(--panel);
+            border-radius: 10px;
+            border: 1px solid var(--line);
+            -webkit-backdrop-filter: blur(10px);
+            backdrop-filter: blur(10px);
+            overflow: hidden;
+            min-width: 0;
+          }
+          .playlist-open {
+            flex: 1;
+            min-width: 0;
+            display: flex;
             align-items: center;
             gap: 10px;
+            border: none;
+            background: transparent;
+            padding: 10px;
+            text-align: left;
+            color: var(--fg);
+          }
+          .playlist-open:hover {
+            border-color: transparent;
+            background: rgba(127, 127, 127, 0.08);
+          }
+          .playlist-meta {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            min-width: 0;
+            flex: 1;
+          }
+          .playlist-card-actions {
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            padding-right: 6px;
+            flex-shrink: 0;
+          }
+          .icon-btn {
+            border: none;
+            background: transparent;
+            color: var(--muted);
+            padding: 5px 7px;
+            font-size: 14px;
+            line-height: 1;
+          }
+          .icon-btn:hover {
+            color: #2563eb;
+            border-color: transparent;
+          }
+          .icon-btn.danger:hover,
+          button.danger {
+            color: #dc2626;
+          }
+          button.danger {
+            border-color: rgba(220, 38, 38, 0.35);
+          }
+          button.danger:hover {
+            border-color: #dc2626;
           }
           .playlist-icon {
             width: 34px;
@@ -1308,8 +2254,7 @@ export class MainPage extends SunPanelPageElement {
             flex-shrink: 0;
           }
           .playlist-name {
-            flex: 1;
-            min-width: 0;
+            display: block;
             font-size: 13px;
             font-weight: 600;
             white-space: nowrap;
@@ -1412,6 +2357,277 @@ export class MainPage extends SunPanelPageElement {
             color: #2563eb;
             font-size: 17px;
             padding: 2px 6px;
+            white-space: nowrap;
+          }
+          .row-btn.added {
+            color: #16a34a;
+            font-size: 11px;
+          }
+          .row-btn.pl {
+            color: var(--muted);
+            font-size: 11px;
+          }
+          .row-btn.pl:hover {
+            color: #2563eb;
+            border-color: transparent;
+          }
+          .row-btn.danger {
+            color: #dc2626;
+            font-size: 15px;
+          }
+          .row-btn.danger:hover {
+            border-color: transparent;
+          }
+          .row-btn:disabled {
+            cursor: default;
+          }
+          button.pl-btn {
+            border-color: rgba(37, 99, 235, 0.35);
+            color: #2563eb;
+          }
+          .page.dark button.pl-btn {
+            color: #93c5fd;
+            border-color: rgba(147, 197, 253, 0.35);
+          }
+          .search-select-bar {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 8px;
+          }
+          .search-select-status {
+            margin-left: auto;
+            font-size: 11px;
+            color: var(--muted);
+          }
+          .track-page-bar {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            margin-top: 10px;
+            padding-top: 8px;
+            border-top: 1px solid var(--line);
+          }
+          .page-btn {
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--chip);
+            color: var(--fg);
+            font-size: 13px;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0;
+            flex-shrink: 0;
+          }
+          .page-btn:hover:not(:disabled) {
+            background: rgba(59, 130, 246, 0.18);
+            border-color: rgba(59, 130, 246, 0.5);
+          }
+          .page-btn:disabled {
+            opacity: 0.35;
+            cursor: default;
+          }
+          .page-info {
+            font-size: 11px;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            text-align: center;
+          }
+          .track-row.selectable {
+            gap: 8px;
+          }
+          .track-check {
+            width: 18px;
+            height: 18px;
+            flex-shrink: 0;
+            border: 1px solid var(--line);
+            border-radius: 3px;
+            background: var(--chip);
+            color: #fff;
+            font-size: 12px;
+            line-height: 1;
+            padding: 0;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+          }
+          .track-check.checked {
+            background: #2563eb;
+            border-color: #2563eb;
+          }
+          .track-row.queued {
+            background: rgba(22, 163, 74, 0.1);
+          }
+          .modal-mask {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.45);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            z-index: 50;
+          }
+          .modal {
+            width: 440px;
+            max-width: 100%;
+            max-height: 86vh;
+            overflow-y: auto;
+            box-sizing: border-box;
+            background: var(--panel);
+            color: var(--fg);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 16px;
+            box-shadow: 0 14px 42px rgba(0, 0, 0, 0.28);
+            -webkit-backdrop-filter: blur(16px);
+            backdrop-filter: blur(16px);
+          }
+          .modal.compact {
+            width: 360px;
+          }
+          .modal-title {
+            font-size: 15px;
+            font-weight: 700;
+          }
+          .modal-sub {
+            font-size: 11px;
+            font-weight: 400;
+            color: var(--muted);
+          }
+          .modal-hint {
+            font-size: 11px;
+            color: var(--muted);
+            line-height: 1.5;
+            margin-top: 8px;
+          }
+          .modal-section-label {
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--muted);
+            margin: 12px 0 6px;
+          }
+          .modal-list {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            max-height: 190px;
+            overflow-y: auto;
+          }
+          .modal-empty {
+            font-size: 12px;
+            color: var(--muted);
+            padding: 6px 0;
+          }
+          .modal-pick {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            box-sizing: border-box;
+            padding: 6px 8px;
+            border: 1px solid var(--line);
+            background: var(--chip);
+            color: var(--fg);
+            text-align: left;
+          }
+          .modal-pick.checked {
+            border-color: #2563eb;
+            background: rgba(37, 99, 235, 0.1);
+          }
+          .pick-check {
+            width: 16px;
+            height: 16px;
+            border: 1px solid var(--line);
+            border-radius: 3px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            flex-shrink: 0;
+          }
+          .modal-pick.checked .pick-check {
+            background: #2563eb;
+            border-color: #2563eb;
+            color: #fff;
+          }
+          .pick-name {
+            flex: 1;
+            min-width: 0;
+            font-size: 12px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .pick-tag {
+            font-size: 10px;
+            color: #16a34a;
+            flex-shrink: 0;
+          }
+          .pick-meta {
+            font-size: 10px;
+            color: var(--muted);
+            flex-shrink: 0;
+          }
+          .modal-divider {
+            height: 1px;
+            background: var(--line);
+            margin: 14px 0 2px;
+          }
+          .modal input[type='text'] {
+            width: 100%;
+            min-width: 0;
+            margin-bottom: 6px;
+            box-sizing: border-box;
+          }
+          .modal-check {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            margin: 4px 0;
+            cursor: pointer;
+          }
+          .modal-check input {
+            width: 14px;
+            height: 14px;
+            accent-color: #2563eb;
+          }
+          .modal-error {
+            color: #dc2626;
+            font-size: 12px;
+            margin-top: 8px;
+            line-height: 1.4;
+          }
+          .modal-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 14px;
+            flex-wrap: wrap;
+          }
+          .toast {
+            position: fixed;
+            left: 50%;
+            bottom: 90px;
+            transform: translateX(-50%);
+            background: rgba(17, 24, 39, 0.92);
+            color: #fff;
+            padding: 8px 14px;
+            border-radius: 18px;
+            font-size: 12px;
+            z-index: 60;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+            max-width: 90%;
+            text-align: center;
           }
           .empty,
           .error-box {
@@ -1806,16 +3022,18 @@ export class MainPage extends SunPanelPageElement {
     this.query = event.target.value;
   }}
               @keydown=${(event) => {
-    if (event.key === 'Enter') this.loadTab('search');
+    if (event.key === 'Enter') this._submitSearch();
   }}
             />
-            <button @click=${() => this.loadTab('search')}>${this.t('MAIN_SEARCH_BTN')}</button>
+            <button @click=${this._submitSearch}>${this.t('MAIN_SEARCH_BTN')}</button>
           </div>
           <button class="small" title=${this.t('MAIN_SETTINGS')} @click=${this._openSettings}>⚙</button>
         </div>
 
         <div class="content">${this._renderContent()}</div>
         ${this._playerBar()}
+        ${this._modals()}
+        ${this.toast ? html`<div class="toast">${this.toast}</div>` : nothing}
       </div>
     `;
   }
