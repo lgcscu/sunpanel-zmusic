@@ -17,22 +17,9 @@
 
 在 Sun-Panel V2 面板上浏览并播放极空间 NAS 中的极音乐曲库，多尺寸播放卡片与同步歌词。
 
-### 应用简介（完整版）
+### 应用简介（完整版，186 字 ≤ 250 字）
 
-极音乐是面向 Sun-Panel V2 的免费开源微应用，通过极音乐官方开放的 Subsonic 媒体库服务连接你的极空间 NAS（默认端口 8025），无需私有接口、不接入第三方服务。
-
-主要功能：
-
-- **六种正在播放卡片**：支持 1×2、2×1、2×2、2×4、4×4、1×full 六种尺寸，按 Sun-Panel 实际卡片尺寸自适应排版；方形封面 / 黑胶唱片 / 纯黑胶碟片三种样式，唱片播放时旋转。
-- **点击封面标记红心**：点击任意卡片封面即可同步在极音乐内为新歌标记 / 取消红心，收藏状态实时同步。
-- **系统媒体控制**：接入 Media Session，Chrome 工具栏媒体按钮、系统媒体键与锁屏控件均可显示并控制当前播放。
-- **唱针与曲目清单**：黑胶 / 碟片样式带简约唱针，点击即可展开曲目清单并选曲播放，面板宽度随歌名长度自适应。
-- **悬停播放控制**：随便听听、播放模式（单曲循环 / 随机 / 顺序 / 顺序循环）、上一首、播放 / 暂停、下一首、重播、定时停止共 7 个控件。
-- **同步滚动歌词**：2×4 两行预览、4×4 居中多行滚动、1×full 单行连续滚动歌词带；当前行按播放进度呈现青→蓝紫→粉渐变点亮（卡拉 OK 效果），长句自动适配字号、不拆句。
-- **音乐库主页**：最近添加、所有专辑、歌手、歌单与搜索，专辑列表去外框。
-- **定时停止**：按时长（15 / 30 / 60 分钟或 1–600 分钟自定义）、按曲目、按时刻自动暂停，刷新后可恢复未到期的定时。
-- **账号隔离**：连接信息仅保存在当前账号的私有数据节点，密码通过 Subsonic token 认证，不传输明文。
-- 深色模式与透明壁纸适配，内置简体中文与英文。
+极音乐（zmusic）是 Sun-Panel 的极空间音乐播放器微应用。支持 1×2、2×1、2×2、2×4、4×4 与 1×full 多尺寸卡片，封面可选方形、黑胶与纯黑胶唱片；点击封面即可为当前歌曲标记或取消红心；播放时同步浏览器媒体控制与系统媒体信息。内置歌单、专辑、歌手、收藏、随机播放、逐行歌词与深浅主题，支持 Subsonic/OpenSubsonic 服务。
 
 > 本项目为个人开发者基于 Sun-Panel V2 开发的第三方应用，非极空间官方应用。
 
@@ -44,22 +31,9 @@
 
 Browse and play your ZSpace ZMusic library on Sun-Panel V2 with multi-size now-playing widgets and synced lyrics.
 
-### Full description
+### Full description（241 characters ≤ 250）
 
-ZMusic is a free, open-source micro-app for Sun-Panel V2. It connects to your ZSpace NAS ZMusic library through the official Subsonic media server API (default port 8025), with no private endpoints and no third-party services.
-
-Highlights:
-
-- **Six now-playing widget sizes**: 1×2, 2×1, 2×2, 2×4, 4×4 and 1×full, each laid out for the real Sun-Panel card dimensions. Three cover styles: square cover, vinyl record and pure vinyl disc, spinning while playing.
-- **Tap the cover to favorite**: tap the artwork on any widget to star / unstar the current song in ZMusic, with instant sync of the favorite state.
-- **System media controls**: Media Session integration exposes title, artist, album and artwork to the Chrome toolbar media button, hardware media keys and lock-screen controls.
-- **Tonearm and track list**: vinyl styles include a minimalist tonearm; tap it or the disc to open the track list and pick a song. Square covers use a small corner triangle as the track-list entry.
-- **Hover playback controls**: shuffle listen, play mode (repeat one / shuffle / sequential / repeat all), previous, play/pause, next, replay and sleep timer — seven controls in total.
-- **Synced lyrics**: two-line preview on 2×4, centered scrolling lyrics on 4×4 and a continuous single-line ticker on 1×full. The active line fills with a cyan → indigo → pink gradient in sync with playback (karaoke style); long lines shrink to fit on one line instead of wrapping.
-- **Library page**: recently added, albums, artists, playlists and search, with a clean borderless album grid.
-- **Sleep timer**: stop by duration (15 / 30 / 60 minutes or a custom 1–600 minutes), by tracks (end of current song / 3 / 5 tracks) or at a specific time; an active timer survives a page refresh.
-- **Account isolation**: connection settings are stored in the current account's private data node; authentication uses a Subsonic token instead of a plaintext password.
-- Dark mode and transparent wallpaper support, with Simplified Chinese and English built in.
+zmusic is a ZSpace music player micro-app for Sun-Panel. It offers 1×2, 2×1, 2×2, 2×4, 4×4 and 1×full widgets with square/vinyl/disc covers, tap-to-star favorites, synced lyrics, playlists, albums, artists and browser Media Session controls.
 
 > This is an independent third-party app for Sun-Panel V2 and is not an official ZSpace application.
 
@@ -119,10 +93,10 @@ Highlights:
 
 | 顺序 | 文件（本地路径） | 大小 | 内容说明 |
 | --- | --- | --- | --- |
-| 1 | `docs/screenshots/01-library.png` | 484 KB | 音乐库主页、去外框专辑卡片、播放模式与定时停止菜单 |
-| 2 | `docs/screenshots/02-widget.png` | 965 KB | 多尺寸正在播放卡片、三种封面样式、7 项悬停控件、唱针曲目清单与渐变色歌词 |
-| 3 | `docs/screenshots/03-config.png` | 614 KB | 连接配置页、封面与歌词选项、透明壁纸主题可读性 |
-| 4 | `docs/screenshots/04-overview.png` | 477 KB | 应用核心功能总览 |
+| 1 | `docs/screenshots/legacy/01-library.png` | 484 KB | 音乐库主页、去外框专辑卡片、播放模式与定时停止菜单 |
+| 2 | `docs/screenshots/legacy/02-widget.png` | 965 KB | 多尺寸正在播放卡片、三种封面样式、7 项悬停控件、唱针曲目清单与渐变色歌词 |
+| 3 | `docs/screenshots/legacy/03-config.png` | 614 KB | 连接配置页、封面与歌词选项、透明壁纸主题可读性 |
+| 4 | `docs/screenshots/legacy/04-overview.png` | 477 KB | 应用核心功能总览 |
 
 应用图标：`public/icon.png`（240×240 PNG，已随安装包附带 `icon.png`）。
 

@@ -1085,12 +1085,81 @@ export function playQueue(songs, index = 0, meta = null, startAt = 0) {
   playCurrent();
 }
 
-/** 追加到当前播放队列（不立即播放） */
+/** 歌曲唯一标识：优先服务端 id，缺失时退回标题/歌手/路径组合 */
+export function songKey(song) {
+  return String(song?.id || `${song?.title || ''}|${song?.artist || ''}|${song?.path || ''}`);
+}
+
+/** 追加到当前播放队列（不立即播放；自动去重，同一首歌不会重复加入） */
 export function enqueue(songs) {
   if (!Array.isArray(songs) || songs.length === 0) return;
-  state.queue = [...state.queue, ...songs];
+  const existing = new Set(state.queue.map(songKey));
+  const items = [];
+  for (const song of songs) {
+    const key = songKey(song);
+    if (existing.has(key)) continue;
+    existing.add(key);
+    items.push(song);
+  }
+  if (items.length === 0) return;
+  state.queue = [...state.queue, ...items];
+  // 卡片曲目清单优先显示来源列表，追加队列时同步扩展来源列表，否则新加入的歌曲不会出现在清单里
+  if (state.source && Array.isArray(state.source.songs)) {
+    const sourceKeys = new Set(state.source.songs.map(songKey));
+    const extra = items.filter((item) => !sourceKeys.has(songKey(item)));
+    if (extra.length) state.source = { ...state.source, songs: [...state.source.songs, ...extra] };
+  }
   persist();
   emit();
+}
+
+/** 从当前播放队列移出指定歌曲（同步卡片来源清单），并维护当前播放索引 */
+export function dequeue(songs) {
+  if (!Array.isArray(songs) || songs.length === 0) return;
+  const removeKeys = new Set(songs.map(songKey));
+  const current = currentSong();
+  const currentKey = current ? songKey(current) : '';
+  const nextQueue = state.queue.filter((song) => !removeKeys.has(songKey(song)));
+  if (nextQueue.length === state.queue.length) return;
+  state.queue = nextQueue;
+  if (state.source && Array.isArray(state.source.songs)) {
+    state.source = {
+      ...state.source,
+      songs: state.source.songs.filter((song) => !removeKeys.has(songKey(song))),
+    };
+  }
+  const currentIndex = currentKey ? nextQueue.findIndex((song) => songKey(song) === currentKey) : -1;
+  if (currentIndex >= 0) {
+    state.index = currentIndex;
+  } else {
+    const wasPlaying = state.playing;
+    state.index = nextQueue.length > 0 ? Math.min(state.index, nextQueue.length - 1) : -1;
+    const element = ensureAudio();
+    element.pause();
+    if (nextQueue.length === 0) {
+      state.playing = false;
+      state.currentTime = 0;
+      state.duration = 0;
+      clearMediaSession();
+    } else if (wasPlaying) {
+      persist();
+      playCurrent();
+      return;
+    } else {
+      state.currentTime = 0;
+      state.duration = Number(currentSong()?.duration) || 0;
+    }
+  }
+  persist();
+  emit();
+}
+
+/** 单首歌曲加入/移出队列切换（全站统一交互） */
+export function toggleQueue(song) {
+  if (!song) return;
+  const key = songKey(song);
+  if (state.queue.some((item) => songKey(item) === key)) dequeue([song]);
+  else enqueue([song]);
 }
 
 /** 随便听听：从极音乐乐库随机取一批歌曲并立即播放 */

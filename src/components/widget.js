@@ -140,6 +140,7 @@ export class Widget extends SunPanelWidgetElement {
     playback: { type: Object, attribute: false },
     display: { type: Object, attribute: false },
     tracklistOpen: { type: Boolean, attribute: false },
+    trackPage: { type: Number, attribute: false },
     timerMenuOpen: { type: Boolean, attribute: false },
     timerCustomMinutes: { type: String, attribute: false },
     timerClockValue: { type: String, attribute: false },
@@ -166,6 +167,7 @@ export class Widget extends SunPanelWidgetElement {
       activeLibrary: null,
     };
     this.tracklistOpen = false;
+    this.trackPage = 0;
     this.timerMenuOpen = false;
     this.timerCustomMinutes = '';
     this.timerClockValue = '';
@@ -331,6 +333,24 @@ export class Widget extends SunPanelWidgetElement {
   _toggleTrackList(event) {
     event?.stopPropagation?.();
     this.tracklistOpen = !this.tracklistOpen;
+    if (this.tracklistOpen) this.trackPage = 0;
+  }
+
+  /** 按实测卡片高度确定每页歌曲数：超过该数量才需要翻页，保证清单不出现滚动条 */
+  _trackPageSize() {
+    const sizes = {
+      '1x2': 3,
+      '1xfull': 3,
+      '2x1': 6,
+      '2x2': 5,
+      '2x4': 5,
+      '4x4': 11,
+    };
+    return sizes[this._size] || 4;
+  }
+
+  _setTrackPage(page) {
+    this.trackPage = Math.max(0, page);
   }
 
   _playFromList(event, index) {
@@ -406,6 +426,9 @@ export class Widget extends SunPanelWidgetElement {
     const url = candidates[0] || '';
     const spin = this.playback.playing ? 'playing' : '';
 
+    const libraryLogo = this._brandIcon;
+    const logoSuffix = `lib-${this._activeSlot}`;
+
     if (style === 'vinyl') {
       return html`<div class="artwork vinyl ${spin}">
         ${url
@@ -419,7 +442,9 @@ export class Widget extends SunPanelWidgetElement {
             @error=${this._onCoverError}
           />`
     : nothing}
-        <div class="vinyl-fallback cover-placeholder ${url ? '' : 'show'}">${MUSIC_ICON}</div>
+        <div class="vinyl-fallback cover-placeholder ${url ? '' : 'show'}">
+          <img class="placeholder-logo ${logoSuffix}" src=${libraryLogo} alt="" />
+        </div>
       </div>`;
     }
 
@@ -436,7 +461,9 @@ export class Widget extends SunPanelWidgetElement {
 
     if (!url) {
       return html`<div class="artwork square">
-        <div class="cover-placeholder">${MUSIC_ICON}</div>
+        <div class="cover-placeholder">
+          <img class="placeholder-logo ${logoSuffix}" src=${libraryLogo} alt="" />
+        </div>
       </div>`;
     }
     return html`<div class="artwork square">
@@ -449,7 +476,9 @@ export class Widget extends SunPanelWidgetElement {
         @load=${this._onCoverLoad}
         @error=${this._onCoverError}
       />
-      <div class="cover-placeholder fallback">${MUSIC_ICON}</div>
+      <div class="cover-placeholder fallback">
+        <img class="placeholder-logo ${logoSuffix}" src=${libraryLogo} alt="" />
+      </div>
     </div>`;
   }
 
@@ -529,33 +558,105 @@ export class Widget extends SunPanelWidgetElement {
     </button>`;
   }
 
+  _trackPager(page, totalPages, start, end, total) {
+    const info = this.t('WIDGET_PAGE_INFO')
+      .replace('{page}', String(page + 1))
+      .replace('{total}', String(totalPages))
+      .replace('{from}', String(start + 1))
+      .replace('{to}', String(end))
+      .replace('{count}', String(total));
+    const first = page === 0;
+    const last = page >= totalPages - 1;
+    return html`<div class="track-pager" @click=${(event) => event.stopPropagation()}>
+      <button
+        class="tp-btn"
+        title=${this.t('WIDGET_PAGE_FIRST')}
+        ?disabled=${first}
+        @click=${() => this._setTrackPage(0)}
+      >«</button>
+      <button
+        class="tp-btn"
+        title=${this.t('WIDGET_PAGE_PREV')}
+        ?disabled=${first}
+        @click=${() => this._setTrackPage(page - 1)}
+      >‹</button>
+      <span class="tp-info" title=${info}>${start + 1}-${end}/${total}</span>
+      <button
+        class="tp-btn"
+        title=${this.t('WIDGET_PAGE_NEXT')}
+        ?disabled=${last}
+        @click=${() => this._setTrackPage(page + 1)}
+      >›</button>
+      <button
+        class="tp-btn"
+        title=${this.t('WIDGET_PAGE_LAST')}
+        ?disabled=${last}
+        @click=${() => this._setTrackPage(totalPages - 1)}
+      >»</button>
+    </div>`;
+  }
+
   _trackPanel() {
     if (!this.tracklistOpen) return nothing;
     const list = this._trackList();
     const songs = list.songs || [];
     if (!songs.length) return nothing;
     const currentId = this._song?.id;
-    return html`<div class="track-panel" @click=${(event) => event.stopPropagation()}>
+    // Audiobookshelf 卡片保持原有曲目展示，不引入分页
+    if (this._isAbs) {
+      return html`<div class="track-panel" @click=${(event) => event.stopPropagation()}>
+        <div class="track-panel-head">
+          <span class="track-panel-title" title=${list.title || ''}>
+            ${list.title || this._t('WIDGET_TRACKLIST')}
+          </span>
+          <button class="track-close" title=${this.t('WIDGET_CLOSE')} @click=${this._toggleTrackList}>
+            ×
+          </button>
+        </div>
+        <div class="track-items">
+          ${songs.map(
+    (song, index) => html`<button
+              class="track-item ${song.id === currentId ? 'current' : ''}"
+              title=${song.title || ''}
+              @click=${(event) => this._playFromList(event, index)}
+            >
+              <span class="track-item-index">${song.id === currentId ? '♪' : index + 1}</span>
+              <span class="track-item-name">${song.title || song.path || '-'}</span>
+            </button>`,
+  )}
+        </div>
+      </div>`;
+    }
+    const pageSize = this._trackPageSize();
+    const totalPages = Math.max(1, Math.ceil(songs.length / pageSize));
+    const page = Math.min(Math.max(0, this.trackPage || 0), totalPages - 1);
+    const start = page * pageSize;
+    const visible = songs.slice(start, start + pageSize);
+    const pager = this._trackPager(page, totalPages, start, start + visible.length, songs.length);
+    const compact = this._size === '1x2' || this._size === '1xfull';
+    return html`<div class="track-panel ${compact ? 'compact-pager' : ''}" @click=${(event) => event.stopPropagation()}>
       <div class="track-panel-head">
         <span class="track-panel-title" title=${list.title || ''}>
           ${list.title || this._t('WIDGET_TRACKLIST')}
         </span>
+        ${compact ? pager : nothing}
         <button class="track-close" title=${this.t('WIDGET_CLOSE')} @click=${this._toggleTrackList}>
           ×
         </button>
       </div>
       <div class="track-items">
-        ${songs.map(
-    (song, index) => html`<button
+        ${visible.map(
+    (song, localIndex) => html`<button
             class="track-item ${song.id === currentId ? 'current' : ''}"
             title=${song.title || ''}
-            @click=${(event) => this._playFromList(event, index)}
+            @click=${(event) => this._playFromList(event, start + localIndex)}
           >
-            <span class="track-item-index">${song.id === currentId ? '♪' : index + 1}</span>
+            <span class="track-item-index">${song.id === currentId ? '♪' : start + localIndex + 1}</span>
             <span class="track-item-name">${song.title || song.path || '-'}</span>
           </button>`,
   )}
       </div>
+      ${compact ? nothing : html`<div class="track-panel-foot">${pager}</div>`}
     </div>`;
   }
 
@@ -2186,7 +2287,8 @@ export class Widget extends SunPanelWidgetElement {
       display: flex;
       align-items: center;
       justify-content: center;
-      color: rgba(255, 255, 255, 0.62);
+      overflow: hidden;
+      background: #1b1530;
       width: 100%;
       height: 100%;
     }
@@ -2195,6 +2297,17 @@ export class Widget extends SunPanelWidgetElement {
       height: 42%;
       max-width: 44px;
       max-height: 44px;
+    }
+    .cover-placeholder img.placeholder-logo {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    /* 极音乐 logo 为圆角方形带透明留白，放大铺满避免出现「方块套方块」 */
+    .cover-placeholder img.placeholder-logo.lib-lib1 {
+      object-fit: cover;
+      transform: scale(1.36);
     }
     .artwork.square .cover-placeholder.fallback {
       display: none;
@@ -2258,10 +2371,21 @@ export class Widget extends SunPanelWidgetElement {
       width: 64%;
       height: 64%;
       border-radius: 50%;
-      background: linear-gradient(135deg, #3b4a6b, #5b4a86);
+      overflow: hidden;
+      background: #1b1530;
     }
     .artwork.vinyl .vinyl-fallback.show {
       display: flex;
+    }
+    .artwork.vinyl .vinyl-fallback img.placeholder-logo {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .artwork.vinyl .vinyl-fallback img.placeholder-logo.lib-lib1 {
+      object-fit: cover;
+      transform: scale(1.36);
     }
     .artwork.disc .disc-center {
       position: relative;
@@ -3416,6 +3540,104 @@ export class Widget extends SunPanelWidgetElement {
       overflow: hidden;
       text-overflow: ellipsis;
       max-width: 220px;
+    }
+    .track-panel-foot {
+      flex-shrink: 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      padding-top: 4px;
+    }
+    .track-pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 3px;
+    }
+    .tp-btn {
+      border: none;
+      background: rgba(255, 255, 255, 0.1);
+      color: #e5e7eb;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .tp-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.22);
+      color: #fff;
+    }
+    .tp-btn:disabled {
+      opacity: 0.32;
+      cursor: default;
+    }
+    .tp-info {
+      flex: 1;
+      text-align: center;
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.72);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+    /* 76px 矮卡片：分页与标题合并到顶栏，留出两行歌曲空间 */
+    .track-panel.compact-pager {
+      gap: 2px;
+      padding: 4px 6px;
+      min-width: min(150px, 92%);
+      max-width: min(92%, 260px);
+    }
+    .track-panel.compact-pager .track-panel-head {
+      gap: 3px;
+    }
+    .track-panel.compact-pager .track-panel-title {
+      display: none;
+    }
+    .track-panel.compact-pager .track-pager {
+      flex: 1;
+    }
+    .track-panel.compact-pager .tp-btn {
+      width: 17px;
+      height: 18px;
+      font-size: 12px;
+    }
+    .track-panel.compact-pager .tp-info {
+      font-size: 9px;
+    }
+    .track-panel.compact-pager .track-close {
+      width: 16px;
+      height: 16px;
+      font-size: 11px;
+    }
+    .track-panel.compact-pager .track-items {
+      gap: 1px;
+    }
+    .track-panel.compact-pager .track-item {
+      padding: 1px 4px;
+      font-size: 10px;
+      line-height: 1.25;
+      gap: 4px;
+    }
+    .track-panel.compact-pager .track-item-index {
+      width: 12px;
+      font-size: 9px;
+    }
+    .size-2x2 .track-panel:not(.compact-pager) .track-item,
+    .size-2x4 .track-panel:not(.compact-pager) .track-item {
+      padding: 2px 6px;
+      font-size: 11px;
+      line-height: 1.2;
+    }
+    .size-2x1 .track-panel-foot {
+      padding-top: 3px;
+    }
+    .size-2x1 .tp-btn {
+      width: 18px;
+      height: 18px;
+      font-size: 11px;
     }
     .hint {
       position: relative;

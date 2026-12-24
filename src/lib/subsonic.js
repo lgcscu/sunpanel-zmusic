@@ -325,9 +325,18 @@ export function buildUrl(config, method, params = {}, options = {}) {
   if (!options.binary) query.f = 'json';
 
   Object.entries(query).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') {
-      url.searchParams.set(key, String(value));
+    if (value === undefined || value === null || value === '') return;
+    // 官方接口允许重复参数（如多个 songId / songIdToAdd / songIndexToRemove），
+    // 数组必须用 append 逐项写入，不能用 set 覆盖成单个值。
+    if (Array.isArray(value)) {
+      value.forEach((item) => {
+        if (item !== undefined && item !== null && item !== '') {
+          url.searchParams.append(key, String(item));
+        }
+      });
+      return;
     }
+    url.searchParams.set(key, String(value));
   });
   return url.toString();
 }
@@ -419,6 +428,40 @@ export async function subsonicCall(api, config, method, params = {}) {
     },
   });
   return unwrap(payload);
+}
+
+/** 新建歌单（传 playlistId 时按官方规范等价于覆盖更新） */
+export async function subsonicCreatePlaylist(api, config, { name, playlistId, songIds = [] } = {}) {
+  const params = {};
+  if (playlistId) params.playlistId = playlistId;
+  if (name) params.name = name;
+  if (songIds.length) params.songId = songIds;
+  return subsonicCall(api, config, 'createPlaylist', params);
+}
+
+/** 更新歌单资料与歌曲（对齐官方 updatePlaylist 参数名） */
+export async function subsonicUpdatePlaylist(api, config, {
+  playlistId,
+  name,
+  comment,
+  isPublic,
+  songIdsToAdd = [],
+  songIndexesToRemove = [],
+} = {}) {
+  if (!playlistId) throw new Error('缺少歌单 ID');
+  const params = { playlistId };
+  if (name !== undefined) params.name = name;
+  if (comment !== undefined) params.comment = comment;
+  if (isPublic !== undefined) params.public = String(Boolean(isPublic));
+  if (songIdsToAdd.length) params.songIdToAdd = songIdsToAdd;
+  if (songIndexesToRemove.length) params.songIndexToRemove = songIndexesToRemove;
+  return subsonicCall(api, config, 'updatePlaylist', params);
+}
+
+/** 删除歌单 */
+export async function subsonicDeletePlaylist(api, config, id) {
+  if (!id) throw new Error('缺少歌单 ID');
+  return subsonicCall(api, config, 'deletePlaylist', { id });
 }
 
 /** 数组字段在 XML→JSON 映射中可能是对象或缺失，统一成数组 */
