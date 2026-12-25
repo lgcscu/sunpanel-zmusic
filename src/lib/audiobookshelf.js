@@ -341,10 +341,17 @@ export function absItemToSongs(config, item, bookmarks = []) {
       title: track.title || `第 ${index + 1} 节`,
     }));
 
+  const tracks = Array.isArray(meta.tracks) ? meta.tracks : [];
+  // ABS 编辑器转换/合并成单个 m4b 时：1 个 track + N 个 chapters。
+  // 所有章节共享同一条整本书音频流，chapters 只负责时间轴切片。
+  const sharedStream = tracks.length === 1 && chapters.length > 1;
+  const primaryTrack = tracks[0] || {};
+
   return chapters.map((chapter, index) => {
     const start = Number(chapter.start) || 0;
-    const end = Number(chapter.end) || start + (Number(meta.tracks[index]?.duration) || 0);
-    const track = meta.tracks[index] || {};
+    const fallbackDuration = Number(tracks[index]?.duration) || Number(primaryTrack.duration) || 0;
+    const end = Number(chapter.end) || start + fallbackDuration;
+    const track = sharedStream ? primaryTrack : (tracks[index] || {});
     const starred = bookmarkTimes.some((time) => time >= start - 1 && time < end);
     return {
       id: `${item.id}::${chapter.id ?? index}`,
@@ -367,6 +374,7 @@ export function absItemToSongs(config, item, bookmarks = []) {
         ino: track.ino || '',
         format: track.format || '',
         mimeType: track.mimeType || '',
+        sharedStream,
         duration: meta.duration,
         coverUrl: cover,
         hasCover: Boolean(absCoverUrl(config, item)),
