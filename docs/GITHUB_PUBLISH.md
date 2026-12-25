@@ -2,7 +2,7 @@
 
 本文档对照 Sun-Panel 官方开发文档（<https://doc.sun-panel.top/zh_cn/micro_app_dev/publish.html>）整理，记录发布标识、规范自查、商店上架资料与 GitHub Release 发布状态。
 
-> 当前状态：`v1.3.8` 为本轮发布版本，新增多卡片独立配置与独立槽位视图、Audiobookshelf 官方搜索与书籍化交互、播放错误可视化提示与已听完过滤；中英文简介与 5 张图集见 [`RELEASE_NOTES_v1.3.8.md`](RELEASE_NOTES_v1.3.8.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。历史版本 `v1.3.7`、`v1.3.6` 及更早发布时间线见文末。
+> 当前状态：`v1.3.8`（同版本修订）为本轮发布版本，新增多卡片独立配置与独立槽位视图、Audiobookshelf 官方搜索与书籍化交互、播放错误可视化提示与已听完过滤；修订加入 ABS 单文件多章节（m4b）支持、封面激活刷新与播放失败提示更正。中英文简介、更新说明与 5 张图集见 [`RELEASE_NOTES_v1.3.8.md`](RELEASE_NOTES_v1.3.8.md)。应用定位为「**音乐 + 有声书，不只是音乐**」。历史版本 `v1.3.7`、`v1.3.6` 及更早发布时间线见文末。
 
 ## 1. 本次发布标识
 
@@ -117,9 +117,9 @@ unzip -p packages/lgcscu-zmusic-1.3.8.zip app.json
 
 ## 7. 安装包校验值（v1.3.8）
 
-- 文件：`packages/lgcscu-zmusic-1.3.8.zip`
-- 大小：226790 字节
-- SHA-256：`3a919f63688d4c87823a66092094a99b03a69b3104ef6d22e4cae5a46615929b`
+- 文件：`packages/lgcscu-zmusic-1.3.8.zip`（同版本修订包，已替换 Release 同名附件）
+- 大小：227741 字节
+- SHA-256：`0ba8cd0a270bce07119d6a89402f3974289f607b70a51b578f5fc0d92394840a`
 
 ## 8. 历史版本
 

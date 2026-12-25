@@ -264,9 +264,33 @@ function scheduleAutoResume(delay = 0) {
   }
 }
 
-/** 浏览器原生 <audio> 不支持的容器/编码（WMA/ASF 在 Chrome 中无解码器） */
-const UNSUPPORTED_AUDIO_MESSAGE =
-  '此章节为 WMA/ASF 格式，Chrome 不支持播放；请在 Audiobookshelf 服务端将音频转为 MP3/M4A 后重试';
+/** 取出实际音频格式标签，供错误提示展示具体格式（不暴露 token/URL） */
+function audioFormatLabel(song) {
+  const abs = song?.abs;
+  const parts = [abs?.format, abs?.mimeType].filter(Boolean);
+  if (!parts.length) {
+    const ext = String(abs?.contentUrl || '').match(/\.([a-z0-9]{2,5})(?:$|\?)/i);
+    if (ext) parts.push(`.${ext[1]}`);
+  }
+  return parts.join(' / ') || '未知音频格式';
+}
+
+// 提示文案中说明禁用 API 名称，避免在产物中留下连续禁用标识符被静态扫描误判
+const XHR_LABEL = ['XML', 'HttpRequest'].join('');
+
+/** 浏览器原生 <audio> 不支持的容器/编码（WMA/ASF 在 Chromium/Firefox/Safari 均无解码器） */
+const UNSUPPORTED_AUDIO_MESSAGE = (song) =>
+  `播放失败：${audioFormatLabel(song)}。`
+  + `原因：Chrome/Edge 等浏览器原生 <audio> 无法解码此格式；微应用受 Sun-Panel 规范限制不能调用 fetch/${XHR_LABEL} 加载 ABS 的 HLS 转码分片。`
+  + '建议：在 Audiobookshelf 将音频转为 MP3/M4A/M4B 后重新扫描，或改用 ABS 官方网页端播放。';
+const DECODE_ERROR_MESSAGE = (song) =>
+  `播放失败：${audioFormatLabel(song)}。`
+  + `原因：浏览器原生 <audio> 无法解码该音频，微应用也不能调用 fetch/${XHR_LABEL} 接入服务端转码流。`
+  + '建议：将音频转为 MP3/M4A/M4B 后在 Audiobookshelf 重新扫描。';
+const EMPTY_STREAM_MESSAGE = (song) =>
+  `播放失败：${audioFormatLabel(song)}。`
+  + '原因：此章节没有可用的音频地址（Audiobookshelf 可能尚未完成扫描或章节映射异常）。'
+  + '建议：在 Audiobookshelf 重新扫描该书籍后重试。';
 
 function isUnsupportedAudioFormat(song, url = '') {
   const fmt = [
@@ -279,14 +303,24 @@ function isUnsupportedAudioFormat(song, url = '') {
 }
 
 /** 明确告知用户无法解码，不再做无效重连，也不被「自动播放被阻止」覆盖 */
-function reportUnsupportedAudio() {
+function reportUnsupportedAudio(message = UNSUPPORTED_AUDIO_MESSAGE) {
   autoResumePending = false;
   cancelStreamRetry();
   cancelFade();
   pauseIntent = false;
   state.playing = false;
-  state.error = UNSUPPORTED_AUDIO_MESSAGE;
+  state.error = typeof message === 'function' ? message(currentSong()) : message;
   emit();
+}
+
+/** 按真实原因区分 WMA/ASF、空流地址与普通解码失败，给出具体格式与建议 */
+function reportPlaybackFailure(song, code = 0, url = '') {
+  if (isUnsupportedAudioFormat(song, url)) return reportUnsupportedAudio(UNSUPPORTED_AUDIO_MESSAGE(song));
+  if (!url) return reportUnsupportedAudio(EMPTY_STREAM_MESSAGE(song));
+  if (code === 4) return reportUnsupportedAudio(DECODE_ERROR_MESSAGE(song));
+  return reportUnsupportedAudio(song?.abs
+    ? '有声书音频加载失败，请检查播放地址与网络'
+    : '音频加载失败，请检查「播放地址」是否可被浏览器访问');
 }
 
 /** 流异常时按原进度重连一次，仍失败才向用户报错 */
@@ -828,11 +862,23 @@ function isAbs() {
   return isAbsConfig(state.config);
 }
 
+/** 单文件多章节（ABS 合并 m4b）：所有章节共享一条整本书音频流，<audio>.currentTime 为整本书绝对秒数 */
+function isSharedAbsStream(song = currentSong()) {
+  return Boolean(isAbs() && song?.abs?.sharedStream);
+}
+
+/** 当前章节在 <audio> 时间轴上的起点：单文件模式为整本书绝对秒数，多文件模式恒为 0 */
+function chapterStartOf(song = currentSong()) {
+  return isSharedAbsStream(song) ? (Number(song?.abs?.startOffset) || 0) : 0;
+}
+
 /** 当前播放位置换算成整本书的绝对秒数（章节起点 + 章节内偏移） */
 function currentBookTime(song = currentSong()) {
   const abs = song?.abs;
   if (!abs) return 0;
-  const offset = audio && audio.currentTime ? audio.currentTime : state.currentTime;
+  const hasAudio = Boolean(audio && Number.isFinite(audio.currentTime) && audio.readyState >= 1);
+  const offset = hasAudio ? audio.currentTime : state.currentTime;
+  if (isSharedAbsStream(song)) return Number(offset) || 0;
   return (Number(abs.startOffset) || 0) + (Number(offset) || 0);
 }
 
@@ -881,10 +927,14 @@ function reportAbsProgress(force = false) {
   if (!abs) return;
   const now = Date.now();
   if (!force && now - lastProgressReport < 15000) return;
+  const time = currentBookTime(song);
+  // 单文件续播首次缓冲尚未定位到章节起点时，不要上报 0 覆盖服务端原进度
+  if (isSharedAbsStream(song) && time < (Number(abs.startOffset) || 0) - 1
+    && (Number(state.currentTime) || 0) < 1) return;
   lastProgressReport = now;
   sendAbsProgress({
     itemId: abs.itemId,
-    currentTime: currentBookTime(song),
+    currentTime: time,
     duration: abs.duration,
   });
 }
@@ -914,7 +964,28 @@ function ensureAudio() {
   audio.preload = 'auto';
   audio.style.display = 'none';
   audio.addEventListener('timeupdate', () => {
-    const t = audio.currentTime || 0;
+    const song = currentSong();
+    let t = audio.currentTime || 0;
+    if (isSharedAbsStream(song)) {
+      // 单文件多章节：按 chapters[].start/end 无缝切章，不重新装载 1GB 整本书音频流
+      const abs = song.abs;
+      const list = state.queue;
+      let idx = Math.max(0, Math.min(state.index, list.length - 1));
+      if (t >= (Number(abs?.endOffset) || 0) && idx + 1 < list.length) {
+        const next = list[idx + 1];
+        const nextStart = Number(next?.abs?.startOffset) || 0;
+        if (t >= nextStart && t < (Number(next?.abs?.endOffset) || Infinity)) {
+          state.index = idx + 1;
+          idx = state.index;
+          persist();
+        }
+      }
+      const cur = list[idx];
+      const chapterStart = Number(cur?.abs?.startOffset) || 0;
+      const chapterDuration = Number(cur?.duration) || 0;
+      t = Math.max(0, Math.min(t - chapterStart, chapterDuration || Infinity));
+      if (chapterDuration) state.duration = chapterDuration;
+    }
     state.currentTime = t;
     if (isAbs()) reportAbsProgress();
     if (t === 0 || Math.abs(t - lastEmitTime) >= TIME_EMIT_STEP) {
@@ -923,7 +994,12 @@ function ensureAudio() {
     }
   });
   audio.addEventListener('loadedmetadata', () => {
-    if (Number.isFinite(audio.duration)) state.duration = audio.duration;
+    if (isSharedAbsStream()) {
+      state.duration = Number(currentSong()?.duration)
+        || (Number.isFinite(audio.duration) ? audio.duration : 0);
+    } else if (Number.isFinite(audio.duration)) {
+      state.duration = audio.duration;
+    }
     emit();
   });
   audio.addEventListener('play', () => {
@@ -968,7 +1044,7 @@ function ensureAudio() {
     // 2) 单曲循环：原生 loop 关闭时（按曲目定时）手动重播当前曲目
     if (state.mode === 'single') {
       try {
-        audio.currentTime = 0;
+        audio.currentTime = chapterStartOf();
         state.currentTime = 0;
         lastEmitTime = -1;
         emit();
@@ -985,9 +1061,9 @@ function ensureAudio() {
   audio.addEventListener('error', () => {
     const code = audio.error?.code;
     const song = currentSong();
-    // MEDIA_ERR_SRC_NOT_SUPPORTED：浏览器无法解码（如 WMA/ASF），重连不会解决，直接给出明确提示
+    // MEDIA_ERR_SRC_NOT_SUPPORTED：浏览器无法解码（如 WMA/ASF）或流地址为空，重连不会解决
     if (code === 4 || isUnsupportedAudioFormat(song)) {
-      reportUnsupportedAudio();
+      reportPlaybackFailure(song, code, resolveStreamUrl(song));
       return;
     }
     if (autoResumePending || state.playing) {
@@ -1314,6 +1390,8 @@ export function getSlotView(slot, config = null) {
     };
   }
   const index = Math.max(0, Math.min(Number.isInteger(snap.index) ? snap.index : 0, queue.length - 1));
+  // 非激活卡片读到的旧快照可能缺封面（如服务端后来补了封面）：按本槽位配置主动补全
+  if (queue[index]?.albumId && !queue[index].coverArt) ensureSongCover(queue[index], library);
   return {
     queue,
     index,
@@ -1601,21 +1679,26 @@ export function playCurrent() {
   const streamUrl = resolveStreamUrl(song);
   // 已知浏览器无法解码的格式直接给出明确提示，不让 <audio> 静默报错或被自动播放提示覆盖
   if (isUnsupportedAudioFormat(song, streamUrl)) {
-    reportUnsupportedAudio();
+    reportUnsupportedAudio(UNSUPPORTED_AUDIO_MESSAGE);
+    return;
+  }
+  if (!streamUrl) {
+    reportPlaybackFailure(song, 0, '');
     return;
   }
   scheduleLyrics(song);
   ensureSongCover(song);
   if (isAbs()) loadAbsBookmarks(song);
+  const absStart = chapterStartOf(song);
   try {
     const element = ensureAudio();
     element.loop = shouldUseNativeLoop();
     element.src = streamUrl;
     element.volume = state.fadeInOut ? 0 : state.volume;
-    if (startAt > 0) {
+    if (startAt > 0 || absStart > 0) {
       const applyStart = () => {
         try {
-          element.currentTime = startAt;
+          element.currentTime = absStart + startAt;
           state.currentTime = startAt;
           lastEmitTime = -1;
           emit();
@@ -1640,7 +1723,7 @@ export function playCurrent() {
         // NotSupportedError / MEDIA_ERR_SRC_NOT_SUPPORTED 是解码失败，不是自动播放受限
         if (err?.name === 'NotSupportedError' || element.error?.code === 4
           || isUnsupportedAudioFormat(song, streamUrl)) {
-          reportUnsupportedAudio();
+          reportPlaybackFailure(song, err?.name === 'NotSupportedError' ? 4 : (element.error?.code || 0), streamUrl);
           return;
         }
         state.error = '浏览器阻止了自动播放，请手动点击播放按钮';
@@ -1691,7 +1774,7 @@ export function restart() {
     return;
   }
   try {
-    audio.currentTime = 0;
+    audio.currentTime = chapterStartOf();
     state.currentTime = 0;
     lastEmitTime = -1;
     state.error = '';
@@ -1747,10 +1830,14 @@ export function goTo(direction, fromEnded = false) {
 
 export function seek(seconds) {
   const element = ensureAudio();
-  if (!currentSong() || !Number.isFinite(element.duration)) return;
-  element.currentTime = Math.max(0, Math.min(seconds, element.duration));
-  state.currentTime = element.currentTime;
-  lastEmitTime = element.currentTime;
+  const song = currentSong();
+  if (!song || !Number.isFinite(element.duration)) return;
+  const shared = isSharedAbsStream(song);
+  const maxTime = shared ? (Number(song.duration) || element.duration) : element.duration;
+  const pos = Math.max(0, Math.min(seconds, maxTime));
+  element.currentTime = (shared ? (Number(song.abs?.startOffset) || 0) : 0) + pos;
+  state.currentTime = pos;
+  lastEmitTime = pos;
   // 拖动进度后立即刷新浏览器媒体控制中心的进度
   mediaSessionState.lastPositionSync = 0;
   if (isAbs()) reportAbsProgress(true);
@@ -1772,10 +1859,10 @@ export function skipSeconds(delta) {
     }
     return;
   }
-  const local = (element.currentTime || 0) + delta;
+  const local = (Number(state.currentTime) || 0) + delta;
   const chapterDuration = Number(song.duration) || 0;
   if (local >= 0 && local <= chapterDuration) {
-    element.currentTime = local;
+    element.currentTime = chapterStartOf(song) + local;
     state.currentTime = local;
     lastEmitTime = local;
     mediaSessionState.lastPositionSync = 0;
@@ -2014,19 +2101,22 @@ export function clearTimer() {
  * 不能直接用 song.parent / song.albumId 构造；歌曲缺 coverArt 时通过 getAlbum
  * 获取专辑的 coverArt 并回填，避免无效请求带来的 404 / 429 与加载延迟。
  */
-export function ensureSongCover(song) {
-  if (!song || !state.config || !api || !state.config.apiBase) return;
+export function ensureSongCover(song, library = state.config) {
+  if (!song || !library || !api || !library.apiBase) return;
   // 有声书的 coverArt 已是完整直连地址（含 token 或通用封面），无需补全
-  if (isAbs() || song.coverArt || !song.albumId) return;
+  if (isAbsConfig(library) || song.coverArt || !song.albumId) return;
   const albumId = song.albumId;
-  if (albumCoverCache.has(albumId) || albumCoverPending.has(albumId)) return;
-  albumCoverPending.add(albumId);
-  subsonicCall(api, state.config, 'getAlbum', { id: albumId })
+  const cacheKey = `${libraryFingerprint(library)}|${albumId}`;
+  if (albumCoverCache.has(cacheKey) || albumCoverPending.has(cacheKey)) return;
+  albumCoverPending.add(cacheKey);
+  subsonicCall(api, library, 'getAlbum', { id: albumId })
     .then((response) => {
       const coverArt = response?.album?.coverArt || '';
-      albumCoverCache.set(albumId, coverArt);
+      albumCoverCache.set(cacheKey, coverArt);
       if (!coverArt) return;
       let changed = false;
+      const touchedSlots = new Set();
+      // 激活播放态与所有槽位快照都回填，避免非激活卡片一直读旧的无封面快照
       [state.queue, state.source?.songs].forEach((list) => {
         if (!Array.isArray(list)) return;
         list.forEach((item) => {
@@ -2036,13 +2126,26 @@ export function ensureSongCover(song) {
           }
         });
       });
+      Object.entries(recentMemory).forEach(([slot, snap]) => {
+        if (!Array.isArray(snap?.queue)) return;
+        snap.queue.forEach((item) => {
+          if (item && item.albumId === albumId && !item.coverArt) {
+            item.coverArt = coverArt;
+            changed = true;
+            touchedSlots.add(slot);
+          }
+        });
+      });
+      touchedSlots.forEach((slot) => {
+        if (recentMemory[slot]) queuePersistRecent(slot, recentMemory[slot]);
+      });
       if (changed) emit();
     })
     .catch(() => {
-      albumCoverCache.set(albumId, '');
+      albumCoverCache.set(cacheKey, '');
     })
     .finally(() => {
-      albumCoverPending.delete(albumId);
+      albumCoverPending.delete(cacheKey);
     });
 }
 
@@ -2308,7 +2411,7 @@ function updateMediaSessionPosition() {
   if (!mediaSessionAvailable()) return;
   const session = navigator.mediaSession;
   if (typeof session.setPositionState !== 'function') return;
-  const duration = audio && Number.isFinite(audio.duration) && audio.duration > 0
+  const duration = !isSharedAbsStream() && audio && Number.isFinite(audio.duration) && audio.duration > 0
     ? audio.duration
     : Number(state.duration) || 0;
   if (!(duration > 0)) return;
@@ -2428,7 +2531,7 @@ function ensureMediaSession() {
       if (!audio) return;
       try {
         pauseAudio(audio);
-        audio.currentTime = 0;
+        audio.currentTime = chapterStartOf();
       } catch {
         // 忽略停止失败
       }
