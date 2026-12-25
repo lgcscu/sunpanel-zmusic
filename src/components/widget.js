@@ -1,7 +1,7 @@
 import { SunPanelWidgetElement } from '@sun-panel/micro-app';
 import { html, css, nothing } from 'lit';
 import * as player from '../lib/player.js';
-import { formatDuration } from '../lib/subsonic.js';
+import { formatDuration, loadConfig, isAbsConfig } from '../lib/subsonic.js';
 import { absGenericCover } from '../lib/audiobookshelf.js';
 import {
   MUSIC_ICON,
@@ -146,6 +146,7 @@ export class Widget extends SunPanelWidgetElement {
     timerClockValue: { type: String, attribute: false },
     timerError: { type: String, attribute: false },
     favToast: { type: String, attribute: false },
+    dismissedPlaybackError: { type: String, attribute: false },
   };
 
   constructor() {
@@ -181,42 +182,85 @@ export class Widget extends SunPanelWidgetElement {
     this._tickerRaf = 0;
     this._visibilityHandler = null;
     this.favToast = '';
+    this.dismissedPlaybackError = '';
     this._favPending = false;
     this._favToastTimer = 0;
     this._configRevision = -1;
   }
 
   onInitialized() {
+    this._widgetId = this.spCtx?.widgetInfo?.widgetId || '';
+    this._cardConfig = null;
+    this._absDefaultView = null;
     this._syncDisplay(this.spCtx?.widgetInfo?.config, this.playback?.config);
     this._unsubscribe = player.subscribe((snapshot) => {
+      const prevError = this.playback?.error || '';
       this.playback = snapshot;
-      // 设置页保存后立即同步外观与媒体库图标，不等平台 widgetInfo 广播
-      if (snapshot.configRevision !== this._configRevision) {
+      if (snapshot.error && snapshot.error !== prevError) this.dismissedPlaybackError = '';
+      // 仅响应本卡片（或旧版无 widgetId）的配置变更，避免其他卡片保存影响本卡外观
+      if (snapshot.configRevision !== this._configRevision
+        && (!this._widgetId || !snapshot.configWidgetId || snapshot.configWidgetId === this._widgetId)) {
         this._configRevision = snapshot.configRevision;
-        this._syncDisplay(snapshot.config || this.spCtx?.widgetInfo?.config);
+        if (this._widgetId && snapshot.configWidgetId === this._widgetId) {
+          this._cardConfig = snapshot.config || this._cardConfig;
+        }
+        this._syncDisplay(snapshot.config || this.spCtx?.widgetInfo?.config, this._cardConfig);
+        this.requestUpdate();
       }
     });
+    // 仅在点击播放/控制类交互时才激活本卡连接；点卡片本体不会切换全局播放器，
+    // 避免一张卡片的操作改变其他卡片的外观与媒体库
+    if (this._widgetId && !this._activateHandler) {
+      this._activateHandler = (event) => {
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        const interactive = path.some((node) => {
+          const cls = node?.classList;
+          return cls && (cls.contains('controls') || cls.contains('controls-layer')
+            || cls.contains('timer-menu') || cls.contains('track-panel')
+            || cls.contains('open-main'));
+        });
+        if (interactive) player.activateWidget(this._widgetId);
+      };
+      this.addEventListener('click', this._activateHandler, true);
+    }
     if (typeof document !== 'undefined' && !this._visibilityHandler) {
       this._visibilityHandler = () => {
-        if (!document.hidden && this.playback?.playing) this._ensureLyricAnimation();
+        if (!document.hidden && this._view?.playing) this._ensureLyricAnimation();
       };
       document.addEventListener('visibilitychange', this._visibilityHandler);
     }
-    player.initPlayer(this.spCtx?.api).catch((error) => {
+    player.initPlayer(this.spCtx?.api).then(async () => {
+      if (!this._widgetId) return;
+      const cfg = await loadConfig(this.spCtx?.api, this._widgetId);
+      this._cardConfig = cfg;
+      this._syncDisplay(this.spCtx?.widgetInfo?.config, cfg);
+      this.requestUpdate();
+      // 有声书卡片默认展示「正在收听」的书籍，点播放即按服务端进度续播
+      if (this._isAbs) this._loadAbsDefault();
+      // 卡片初始化不抢占全局连接：只有用户点击播放/控制时才激活本卡片
+    }).catch((error) => {
       console.warn('[zmusic] 初始化播放器失败', error);
     });
   }
 
-  onWidgetInfoChanged(newWidgetInfo) {
-    this._syncDisplay(newWidgetInfo?.config, this.playback?.config);
-    // 卡片与设置页若运行在不同实例中，通过平台广播的 widgetInfo 感知媒体库切换并立即装载
-    const nextSlot = newWidgetInfo?.config?.activeLibrary;
-    const current = player.getState();
-    if (nextSlot && current.ready && current.config && current.config.activeLibrary !== nextSlot) {
-      player.refreshConfig({ ...current.config, activeLibrary: nextSlot }).catch((error) => {
-        console.warn('[zmusic] 同步媒体库配置失败', error);
-      });
+  /** 有声书卡片无本槽位播放快照时，拉取服务端「继续收听」中的最近书籍用于展示 */
+  async _loadAbsDefault() {
+    const slot = this._activeSlot;
+    if (player.getSlotView(slot, this._cardConfig)) return;
+    try {
+      const view = await player.fetchAbsContinueView(this._cardConfig);
+      if (view && this._isAbs) {
+        this._absDefaultView = view;
+        this.requestUpdate();
+      }
+    } catch (error) {
+      console.warn('[zmusic] 读取正在收听的书籍失败', error);
     }
+  }
+
+  onWidgetInfoChanged(newWidgetInfo) {
+    this._widgetId = newWidgetInfo?.widgetId || this._widgetId || '';
+    this._syncDisplay(newWidgetInfo?.config, this._cardConfig || this.playback?.config);
   }
 
   _syncDisplay(config, fallbackConfig = null) {
@@ -253,14 +297,59 @@ export class Widget extends SunPanelWidgetElement {
     };
   }
 
-  /** 当前生效的媒体库槽位（优先卡片自身配置，回退全局配置） */
+  /** 当前卡片绑定的媒体库槽位：只由本卡片自身配置决定，不随其他卡片切换 */
   get _activeSlot() {
     return this.display.activeLibrary
-      || this.playback?.config?.activeLibrary
+      || this._cardConfig?.activeLibrary
       || 'lib1';
   }
 
-  /** 实际显示的卡片品牌图标键：auto 时跟随设置页选中的媒体库，手动选择后固定 */
+  /** 本卡片自己的连接配置（不读取全局生效配置） */
+  get _slotConfig() {
+    const slot = this._activeSlot;
+    return this._cardConfig?.libraries?.[slot] || this._cardConfig || null;
+  }
+
+  /**
+   * 本卡片的展示视图：
+   * - 当前正由本卡片驱动播放时，显示实时播放状态；
+   * - 其余卡片显示各自媒体库槽位的最近内容（有声书默认显示正在收听的书籍），
+   *   因此点一张卡片的播放/切库不会改变其他卡片的外观与内容。
+   */
+  get _view() {
+    const live = this.playback || {};
+    const active = Boolean(this._widgetId) && live.configWidgetId === this._widgetId;
+    const cfg = this._slotConfig || live.config || null;
+    const libraryType = isAbsConfig(cfg) ? 'audiobookshelf' : 'subsonic';
+    const idleLyrics = { status: 'idle', lines: [], songId: '' };
+    if (active) return live;
+    const slotView = player.getSlotView(this._activeSlot, this._cardConfig);
+    const view = slotView || this._absDefaultView;
+    if (view) {
+      return {
+        ...live,
+        ...view,
+        config: cfg,
+        libraryType,
+        playing: false,
+        lyrics: idleLyrics,
+      };
+    }
+    return {
+      ...live,
+      queue: [],
+      index: -1,
+      currentTime: 0,
+      duration: 0,
+      source: null,
+      playing: false,
+      lyrics: idleLyrics,
+      config: cfg,
+      libraryType,
+    };
+  }
+
+  /** 实际显示的卡片品牌图标键：auto 时跟随本卡片设置的媒体库，手动选择后固定 */
   get _effectiveBrandKey() {
     return this.display.brandIcon === 'auto'
       ? (SLOT_BRAND[this._activeSlot] || 'zmusic')
@@ -277,12 +366,12 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   get _configured() {
-    return Boolean(this.playback.config && this.playback.config.apiBase);
+    return Boolean(this._slotConfig?.apiBase || this._view.config?.apiBase);
   }
 
   /** 当前媒体库是否为 Audiobookshelf 官方 API */
   get _isAbs() {
-    return this.playback.libraryType === 'audiobookshelf';
+    return this._view.libraryType === 'audiobookshelf';
   }
 
   /** 随媒体库类型切换文案，未定义映射的键保持原文 */
@@ -294,8 +383,22 @@ export class Widget extends SunPanelWidgetElement {
     return this._t('TIMER_TRACK_UNIT');
   }
 
+  /** 播放/暂停：有声书未装载章节队列时按服务端进度直接续播正在收听的书籍 */
+  _playToggle(event) {
+    event?.stopPropagation?.();
+    if (this._isAbs && this._absDefaultView
+      && !player.getSlotView(this._activeSlot, this._cardConfig)) {
+      player.loadAbsBook(this._absDefaultView.source.id).catch((error) => {
+        console.warn('[zmusic] 有声书续播失败', error);
+      });
+      return;
+    }
+    player.togglePlay();
+  }
+
   get _song() {
-    return this.playback.index >= 0 ? this.playback.queue[this.playback.index] : null;
+    const view = this._view;
+    return view.index >= 0 ? view.queue?.[view.index] : null;
   }
 
   /** 有声书：歌名区改为书名 + 作者 + 演播者；章节名放在原歌词区 */
@@ -320,16 +423,20 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _openMain() {
+    if (this._widgetId) player.activateWidget(this._widgetId);
     this.spCtx?.api?.window?.open({
       componentName: 'zmusic-main',
       title: this.t('WIDGET_OPEN'),
+      customParam: { widgetId: this._widgetId },
     });
   }
 
   _openSettings() {
+    if (this._widgetId) player.activateWidget(this._widgetId);
     this.spCtx?.api?.window?.open({
       componentName: 'zmusic-config',
       title: this.t('CFG_TITLE_EDIT'),
+      customParam: { widgetId: this._widgetId },
     });
   }
 
@@ -423,7 +530,9 @@ export class Widget extends SunPanelWidgetElement {
 
   _artwork(size) {
     const style = this._artStyle;
-    const list = this.display.showCover ? player.currentCoverCandidates(size) : [];
+    const list = this.display.showCover
+      ? player.coverCandidatesForSong(this._song, size, this._slotConfig)
+      : [];
     // 有声书缺封面时用枣红纯色 + 书名文字的通用封面；服务端自带封面则直接沿用
     const generic = this._isAbs && this.display.showCover && list.length === 0
       ? absGenericCover(this._song?.abs?.bookTitle || this._song?.title || '')
@@ -431,7 +540,7 @@ export class Widget extends SunPanelWidgetElement {
     const candidates = generic ? [generic] : list;
     this._coverCandidates = candidates;
     const url = candidates[0] || '';
-    const spin = this.playback.playing ? 'playing' : '';
+    const spin = this._view.playing ? 'playing' : '';
 
     const libraryLogo = this._brandIcon;
     const logoSuffix = `lib-${this._activeSlot}`;
@@ -506,7 +615,11 @@ export class Widget extends SunPanelWidgetElement {
 
   /** 歌单数据：优先来源列表，其次当前队列；单曲播放时也保证至少包含当前歌曲 */
   _trackList() {
-    const list = player.getTrackList();
+    const view = this._view;
+    const source = view.source;
+    const list = source?.songs?.length
+      ? { title: source.name || '', type: source.type || '', songs: source.songs }
+      : player.getTrackList();
     const songs = list.songs && list.songs.length
       ? list.songs
       : (this._song ? [this._song] : []);
@@ -669,7 +782,7 @@ export class Widget extends SunPanelWidgetElement {
 
   /** 定时停止生效时，在卡片右上角（打开乐库图标左侧）显示剩余时间 / 剩余曲目数 */
   _timerChip() {
-    const timer = this.playback.timer;
+    const timer = this._view.timer;
     if (!timer || !timer.active) return nothing;
     let text = '';
     if (timer.type === 'tracks') {
@@ -694,7 +807,7 @@ export class Widget extends SunPanelWidgetElement {
   /* ---------------------------- 定时停止（卡片内操作） ---------------------------- */
 
   _timerStatusText() {
-    const timer = this.playback.timer;
+    const timer = this._view.timer;
     if (!timer || !timer.active) return '';
     if (timer.type === 'tracks') {
       return `${this.t('TIMER_REMAIN')} ${timer.tracksLeft} ${this._timerUnit()}`;
@@ -750,7 +863,7 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _timerMenu() {
-    const timer = this.playback.timer || {};
+    const timer = this._view.timer || {};
     const presets = [15, 30, 60];
     return html`
       <div class="timer-menu-title">${this.t('TIMER_MENU_TITLE')}</div>
@@ -952,8 +1065,8 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _controls(compact = false) {
-    const mode = this.playback.mode || 'sequence';
-    const playing = this.playback.playing;
+    const mode = this._view.mode || 'sequence';
+    const playing = this._view.playing;
     const abs = this._isAbs;
     return html`<div class="controls ${compact ? 'compact' : ''} ${abs ? 'abs' : ''}">
       ${abs
@@ -991,10 +1104,7 @@ export class Widget extends SunPanelWidgetElement {
       <button
         class="ctrl primary"
         title=${playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
-        @click=${(event) => {
-    event.stopPropagation();
-    player.togglePlay();
-  }}
+        @click=${(event) => this._playToggle(event)}
       >
         ${playing ? ICON_PAUSE : ICON_PLAY}
       </button>
@@ -1020,7 +1130,7 @@ export class Widget extends SunPanelWidgetElement {
         ${ICON_REPLAY}
       </button>
       <button
-        class="ctrl timer ${this.playback.timer?.active ? 'active' : ''}"
+        class="ctrl timer ${this._view.timer?.active ? 'active' : ''}"
         title=${this.t('TIMER_TITLE')}
         @click=${(event) => this._toggleTimerMenu(event)}
       >
@@ -1030,8 +1140,8 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _progress() {
-    const duration = this.playback.duration || 0;
-    const current = Math.min(this.playback.currentTime || 0, duration || this.playback.currentTime || 0);
+    const duration = this._view.duration || 0;
+    const current = Math.min(this._view.currentTime || 0, duration || this._view.currentTime || 0);
     return html`<div class="progress-row" @click=${(event) => event.stopPropagation()}>
       <span>${formatDuration(current)}</span>
       <input
@@ -1049,7 +1159,7 @@ export class Widget extends SunPanelWidgetElement {
 
   /** 1×2 / 2×1 简约降级：只保留上一首 / 播放暂停 / 下一首，无进度条与大遮罩 */
   _miniControls() {
-    const playing = this.playback.playing;
+    const playing = this._view.playing;
     const abs = this._isAbs;
     return html`<div class="controls mini ${abs ? 'abs' : ''}">
       <button
@@ -1066,10 +1176,7 @@ export class Widget extends SunPanelWidgetElement {
       <button
         class="ctrl primary"
         title=${playing ? this.t('WIDGET_PAUSE') : this.t('WIDGET_PLAY')}
-        @click=${(event) => {
-    event.stopPropagation();
-    player.togglePlay();
-  }}
+        @click=${(event) => this._playToggle(event)}
       >
         ${playing ? ICON_PAUSE : ICON_PLAY}
       </button>
@@ -1102,7 +1209,7 @@ export class Widget extends SunPanelWidgetElement {
   _lyricsBlock() {
     if (!this.display.showLyrics) return nothing;
     if (this._isAbs) return this._chaptersBlock();
-    const lyr = this.playback.lyrics;
+    const lyr = this._view.lyrics;
     if (!lyr || lyr.status === 'idle') return nothing;
     if (lyr.status === 'loading') {
       return html`<div class="lyrics empty">${this.t('WIDGET_LYRICS_LOADING')}</div>`;
@@ -1155,7 +1262,9 @@ export class Widget extends SunPanelWidgetElement {
    * 正在播放的章节加粗点亮，其余正常显示；点击行可直接跳到该节。
    */
   _chaptersBlock() {
-    const list = player.getTrackList();
+    const list = this._view.source?.songs?.length
+      ? this._view.source
+      : { songs: this._view.queue || [] };
     const songs = list.songs || [];
     if (songs.length === 0) {
       return html`<div class="lyrics empty">${this._t('WIDGET_NO_LYRICS')}</div>`;
@@ -1222,7 +1331,7 @@ export class Widget extends SunPanelWidgetElement {
 
   /** 当前行结束时刻：直接使用解析层规范化的 line.end（下一行起点 - 1ms） */
   _lineEnd(active) {
-    const line = this.playback.lyrics?.lines?.[active];
+    const line = this._view.lyrics?.lines?.[active];
     if (!line) return 1;
     const start = line.time || 0;
     return line.end && line.end > start ? line.end : start + 0.5;
@@ -1233,7 +1342,7 @@ export class Widget extends SunPanelWidgetElement {
    * 在「本行开始 → 本行结束」之间线性插值；无提前量、无字数估算。
    */
   _lineProgress(active) {
-    const lyr = this.playback.lyrics;
+    const lyr = this._view.lyrics;
     if (!lyr || !lyr.lines || !lyr.lines.length || active < 0) return 0;
     const time = player.getCurrentTime() + player.getLyricOffset();
     let start = 0;
@@ -1242,7 +1351,7 @@ export class Widget extends SunPanelWidgetElement {
       start = lyr.lines[active]?.time || 0;
       end = this._lineEnd(active);
     } else {
-      const duration = this.playback.duration || 0;
+      const duration = this._view.duration || 0;
       const count = lyr.lines.length || 1;
       if (duration > 0) {
         start = (active / count) * duration;
@@ -1259,7 +1368,7 @@ export class Widget extends SunPanelWidgetElement {
 
   /** 命中规则：audio.currentTime >= line.time，无任何硬编码提前量 */
   _lyricIndex() {
-    const lyr = this.playback.lyrics;
+    const lyr = this._view.lyrics;
     if (!lyr || lyr.status !== 'ready' || !lyr.lines || lyr.lines.length === 0) return -1;
     const time = player.getCurrentTime() + player.getLyricOffset();
     if (lyr.synced) {
@@ -1270,7 +1379,7 @@ export class Widget extends SunPanelWidgetElement {
       }
       return active;
     }
-    const duration = this.playback.duration || 0;
+    const duration = this._view.duration || 0;
     if (duration > 0) {
       const ratio = Math.max(0, Math.min(0.9999, time / duration));
       return Math.floor(ratio * lyr.lines.length);
@@ -1316,7 +1425,7 @@ export class Widget extends SunPanelWidgetElement {
 
   _syncLyricScroll() {
     const active = this._lyricIndex();
-    const songId = this.playback.lyrics?.songId || '';
+    const songId = this._view.lyrics?.songId || '';
     if (active === this._lastLyricIndex && songId === this._lastLyricSong) return;
     this._lastLyricIndex = active;
     this._lastLyricSong = songId;
@@ -1404,7 +1513,7 @@ export class Widget extends SunPanelWidgetElement {
     const root = this.renderRoot || this.shadowRoot;
     const box = root?.querySelector('.lyrics.ticker');
     const track = box?.querySelector('.ticker-track');
-    const lyr = this.playback.lyrics;
+    const lyr = this._view.lyrics;
     if (!box || !track || !lyr || lyr.status !== 'ready' || !lyr.lines || lyr.lines.length === 0) {
       return false;
     }
@@ -1429,7 +1538,7 @@ export class Widget extends SunPanelWidgetElement {
   /** 以真实播放时钟逐字点亮当前行；换行后按字符顺序推进，第二行不会与第一行同时填色 */
   _updateLyricChars() {
     const root = this.renderRoot || this.shadowRoot;
-    const lyr = this.playback.lyrics;
+    const lyr = this._view.lyrics;
     if (!root || !lyr || lyr.status !== 'ready' || !lyr.lines?.length) return;
     const active = this._lyricIndex();
     if (active < 0) return;
@@ -1459,7 +1568,7 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _ensureLyricAnimation() {
-    if (!this.playback.playing || !LYRICS_SIZES.has(this._size)) return;
+    if (!this._view.playing || !LYRICS_SIZES.has(this._size)) return;
     if (this._tickerRaf) return;
     const step = () => {
       this._tickerRaf = 0;
@@ -1467,7 +1576,7 @@ export class Widget extends SunPanelWidgetElement {
       if (typeof document !== 'undefined' && document.hidden) return;
       this._updateLyricChars();
       if (this._size === '1xfull') this._updateTicker();
-      if (this.playback.playing) this._tickerRaf = requestAnimationFrame(step);
+      if (this._view.playing) this._tickerRaf = requestAnimationFrame(step);
     };
     this._tickerRaf = requestAnimationFrame(step);
   }
@@ -1676,14 +1785,25 @@ export class Widget extends SunPanelWidgetElement {
     else if (size === '1x1') content = this._renderLegacyMini();
     else content = this._renderStandard();
 
+    const error = this._view.error || '';
     return html`<div class="widget ${dark}">
       ${content}
       ${this.favToast ? html`<div class="fav-toast" role="status">${this.favToast}</div>` : nothing}
+      ${error && error !== this.dismissedPlaybackError
+    ? html`<div class="playback-error" role="alert" @click=${(event) => event.stopPropagation()}>
+              <span>${error}</span>
+              <button title="关闭" @click=${() => { this.dismissedPlaybackError = error; }}>✕</button>
+            </div>`
+    : nothing}
       ${this._timerPopover()}
     </div>`;
   }
 
   onDisconnected() {
+    if (this._activateHandler) {
+      this.removeEventListener('click', this._activateHandler, true);
+      this._activateHandler = null;
+    }
     if (this._unsubscribe) {
       player.unsubscribe(this._unsubscribe);
       this._unsubscribe = null;
@@ -2274,6 +2394,38 @@ export class Widget extends SunPanelWidgetElement {
       box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
       -webkit-backdrop-filter: blur(8px);
       backdrop-filter: blur(8px);
+    }
+    .playback-error {
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 8px;
+      z-index: 20;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(153, 27, 27, 0.96);
+      color: #fff;
+      font-size: 11px;
+      line-height: 1.4;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+      overflow-wrap: anywhere;
+    }
+    .playback-error span {
+      flex: 1;
+    }
+    .playback-error button {
+      flex: none;
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      background: transparent;
+      color: #fff;
+      border-radius: 4px;
+      padding: 0 5px;
+      cursor: pointer;
+      font-size: 11px;
+      line-height: 1.5;
     }
     .artwork {
       position: relative;

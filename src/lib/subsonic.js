@@ -13,6 +13,13 @@ export const CLIENT_NAME = 'sunpanel-zmusic';
 export const API_VERSION = '1.16.1';
 export const CONFIG_NODE = 'config';
 export const CONFIG_KEY = 'zmusic';
+
+/** 按卡片分片的数据节点 key；无 widgetId 时沿用旧全局 key，确保已安装卡片无缝升级 */
+export function configKeyFor(widgetId) {
+  return widgetId && widgetId !== '__default__'
+    ? `${CONFIG_KEY}:widget:${widgetId}`
+    : CONFIG_KEY;
+}
 export const LIBRARY_SLOTS = ['lib1', 'lib2', 'lib3'];
 
 export const DEFAULT_LIBRARY = {
@@ -200,55 +207,81 @@ export function normalizeBase(value) {
 }
 
 /**
- * 配置内存缓存：页面与卡片共用同一模块实例时，设置页打开、卡片初始化与保存后回读
- * 直接命中内存，不必反复跨平台桥读取 dataNode 并重复解密。
+ * 配置内存缓存：按卡片 key 分片，页面与卡片共用同一模块实例时，
+ * 设置页打开、卡片初始化与保存后回读直接命中内存，不必反复跨平台桥读取 dataNode 并重复解密。
  */
-const configCache = { value: null, promise: null };
+const configCache = new Map();
+
+/** 同步取已缓存的明文配置（用于卡片交互时立即切换生效连接） */
+export function peekConfigCache(widgetId = '') {
+  return configCache.get(configKeyFor(widgetId))?.value || null;
+}
+
+/** 判断指定卡片是否已独立保存过配置（区别于继承全局模板） */
+export async function hasWidgetConfig(api, widgetId = '') {
+  const key = configKeyFor(widgetId);
+  if (!api?.dataNode || !widgetId || key === CONFIG_KEY) return false;
+  try {
+    const raw = await api.dataNode.user.getByKey(CONFIG_NODE, key);
+    return Boolean(raw && typeof raw === 'object');
+  } catch {
+    return false;
+  }
+}
 
 /** 缓存已保存/已读取的明文配置（调用方传入的配置应为独立副本） */
-export function primeConfigCache(config) {
+export function primeConfigCache(config, widgetId = '') {
   const next = config && typeof config === 'object' ? normalizeConfig(config) : null;
-  configCache.value = next;
-  configCache.promise = null;
+  const key = configKeyFor(widgetId);
+  if (next) configCache.set(key, { value: next, promise: null });
+  else configCache.delete(key);
   return next;
 }
 
-export function loadConfig(api) {
+export function loadConfig(api, widgetId = '') {
   if (!api || !api.dataNode) return Promise.resolve(null);
-  if (configCache.value) return Promise.resolve(configCache.value);
-  if (configCache.promise) return configCache.promise;
+  const key = configKeyFor(widgetId);
+  const cached = configCache.get(key);
+  if (cached?.value) return Promise.resolve(cached.value);
+  if (cached?.promise) return cached.promise;
   const promise = (async () => {
     try {
-      const raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
+      let raw = await api.dataNode.user.getByKey(CONFIG_NODE, key);
+      // 卡片尚未独立保存过：继承旧全局 zmusic 作为默认模板，不改写旧数据
+      if ((!raw || typeof raw !== 'object') && key !== CONFIG_KEY) {
+        raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
+      }
       if (!raw || typeof raw !== 'object') return null;
       // 密文 → 明文：兼容旧版明文配置（无加密前缀时原样返回）
       const config = normalizeConfig(await decryptSecrets(raw));
-      configCache.value = config;
+      configCache.set(key, { value: config, promise: null });
       return config;
     } catch (error) {
       console.warn('[zmusic] 读取配置失败', error);
       return null;
     }
   })();
-  configCache.promise = promise;
+  configCache.set(key, { value: null, promise });
   promise.then(
     () => {
-      if (configCache.promise === promise) configCache.promise = null;
+      const entry = configCache.get(key);
+      if (entry?.promise === promise) entry.promise = null;
     },
     () => {
-      if (configCache.promise === promise) configCache.promise = null;
+      const entry = configCache.get(key);
+      if (entry?.promise === promise) entry.promise = null;
     },
   );
   return promise;
 }
 
-export async function saveConfig(api, config) {
+export async function saveConfig(api, config, widgetId = '') {
   if (!api || !api.dataNode) throw new Error('平台数据节点不可用');
   // 明文 → 密文：只加密密码与 API 密钥，地址 / 账号等仍可直接在配置页展示
   const normalized = normalizeConfig(config);
   const stored = await encryptSecrets(normalized);
-  await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, stored);
-  primeConfigCache(normalized);
+  await api.dataNode.user.setByKey(CONFIG_NODE, configKeyFor(widgetId), stored);
+  primeConfigCache(normalized, widgetId);
 }
 
 export function isConfigured(config) {
