@@ -15,7 +15,10 @@ import {
   absGetLibraryItems,
   absGetItemsInProgress,
   absGetAllProgress,
+  absGetItemProgress,
   absGetSeries,
+  absGetAuthor,
+  absSearchLibrary,
   absGetAllBookmarks,
   absGetItem,
   absGetItemBasic,
@@ -24,6 +27,7 @@ import {
   absItemToSongs,
   absBookMeta,
   absNormalizeProgress,
+  absIsFinished,
 } from '../lib/audiobookshelf.js';
 import { BRAND_ICONS, SLOT_BRAND } from '../lib/brand-icons.js';
 import {
@@ -101,6 +105,7 @@ export class MainPage extends SunPanelPageElement {
     playlistEditDialog: { type: Object, attribute: false },
     confirmDialog: { type: Object, attribute: false },
     toast: { type: String, attribute: false },
+    dismissedPlaybackError: { type: String, attribute: false },
   };
 
   constructor() {
@@ -129,6 +134,7 @@ export class MainPage extends SunPanelPageElement {
     this.playlistEditDialog = null;
     this.confirmDialog = null;
     this.toast = '';
+    this.dismissedPlaybackError = '';
     this._toastTimer = null;
     this._unsubscribe = null;
     this._randomPending = false;
@@ -153,11 +159,17 @@ export class MainPage extends SunPanelPageElement {
     return this._t('TIMER_TRACK_UNIT');
   }
 
-  onInitialized() {
+  onInitialized({ customParam, widgetInfo } = {}) {
+    this._widgetId = customParam?.widgetId || widgetInfo?.widgetId || '';
     this._unsubscribe = player.subscribe((snapshot) => {
       const prevSlot = this.playback?.config?.activeLibrary;
       const prevRevision = this.playback?.configRevision;
+      const prevError = this.playback?.error || '';
       this.playback = snapshot;
+      if (snapshot.error && snapshot.error !== prevError) {
+        this.dismissedPlaybackError = '';
+        this._toast(snapshot.error);
+      }
       const nextSlot = snapshot?.config?.activeLibrary;
       const nextRevision = snapshot?.configRevision;
       // 切换音乐库或连接配置变化时，关闭所有弹窗并重新加载当前页，避免把歌曲写错库
@@ -170,7 +182,8 @@ export class MainPage extends SunPanelPageElement {
         this.loadTab(this.tab);
       }
     });
-    player.initPlayer(this.spCtx?.api).then(() => {
+    player.initPlayer(this.spCtx?.api).then(async () => {
+      if (this._widgetId) await player.activateWidget(this._widgetId);
       this.loadTab(this.tab);
     }).catch((error) => {
       this.error = error?.message || String(error);
@@ -234,7 +247,15 @@ export class MainPage extends SunPanelPageElement {
 
   /** 用 /api/me/progress 的真实进度映射书籍卡片 */
   _absAlbum(item) {
-    return absItemToAlbum(this._config(), item, this._absProgress.get(item.id));
+    const meta = item?.media?.metadata || {};
+    const series = Array.isArray(meta.series)
+      ? meta.series.map((s) => s?.name).filter(Boolean).join(' ')
+      : (meta.seriesName || '');
+    return {
+      ...absItemToAlbum(this._config(), item, this._absProgress.get(item.id)),
+      series,
+      tags: Array.isArray(item?.media?.tags) ? item.media.tags.join(' ') : '',
+    };
   }
 
   _setAbsProgress(list) {
@@ -290,11 +311,13 @@ export class MainPage extends SunPanelPageElement {
         absGetItemsInProgress(api, config, 40),
       ]);
       this._setAbsProgress(progressList);
-      items.sort((a, b) =>
+      // 已听完的书籍不再出现在「继续收听」
+      const active = items.filter((item) => !absIsFinished(this._absProgress.get(item.id)));
+      active.sort((a, b) =>
         (this._absProgress.get(b.id)?.lastUpdate || Number(b.progressLastUpdate) || 0)
         - (this._absProgress.get(a.id)?.lastUpdate || Number(a.progressLastUpdate) || 0));
       this._absBooks = [];
-      this.albums = items.map((item) => this._absAlbum(item));
+      this.albums = active.map((item) => this._absAlbum(item));
     } else if (tab === 'albums') {
       const [progressList, libraries] = await Promise.all([progressTask, this._absLibraries(config)]);
       this._setAbsProgress(progressList);
@@ -373,9 +396,24 @@ export class MainPage extends SunPanelPageElement {
 
   _seriesGroups() {
     if (!this.seriesGroups.length) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+    const q = (this.tabFilter || '').trim().toLowerCase();
+    const groups = q
+      ? this.seriesGroups
+        .map((group) => ({
+          ...group,
+          books: group.books.filter((item) => {
+            const meta = item?.media?.metadata || {};
+            return [meta.title, meta.authorName, meta.narratorName, meta.seriesName]
+              .some((value) => String(value || '').toLowerCase().includes(q));
+          }),
+        }))
+        .filter((group) => group.name.toLowerCase().includes(q) || group.books.length > 0)
+      : this.seriesGroups;
+    if (groups.length === 0) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
     return html`
+      ${this.tabFilter ? this._filterBanner(this.seriesGroups.length, groups.length) : nothing}
       <div class="series-groups">
-        ${this.seriesGroups.map(
+        ${groups.map(
     (group) => html`
             <div class="series-group ${group.expanded ? 'open' : ''}">
               <button class="series-head" @click=${() => this._toggleSeries(group.id)}>
@@ -406,18 +444,39 @@ export class MainPage extends SunPanelPageElement {
       return;
     }
     if (this._isAbs) {
-      if (this._absBooks.length === 0) await this._loadAbsTab('albums');
-      const q = this.query.trim().toLowerCase();
-      const books = this._absBooks.filter((item) => {
-        const meta = item.media?.metadata || {};
-        return [meta.title, meta.authorName, meta.narratorName, meta.seriesName]
-          .some((value) => String(value || '').toLowerCase().includes(q));
+      // 走 ABS 官方库内搜索接口，返回书籍 / 作者 / 系列 / 标签四类结果
+      const config = this._config();
+      const [libraries, progressList] = await Promise.all([
+        this._absLibraries(config),
+        absGetAllProgress(this.spCtx.api, config).catch(() => []),
+      ]);
+      this._setAbsProgress(progressList);
+      const bookLibs = libraries.filter((lib) => lib.mediaType === 'book');
+      const responses = await Promise.all(bookLibs.map((lib) =>
+        absSearchLibrary(this.spCtx.api, config, lib.id, this.query.trim()).catch(() => null)));
+      const books = [];
+      const authors = [];
+      const series = [];
+      const tags = [];
+      const seenBooks = new Set();
+      const seenAuthors = new Set();
+      const seenSeries = new Set();
+      const seenTags = new Set();
+      responses.filter(Boolean).forEach((res) => {
+        res.books.forEach((item) => {
+          if (item?.id && !seenBooks.has(item.id)) { seenBooks.add(item.id); books.push(item); }
+        });
+        res.authors.forEach((item) => {
+          if (item?.id && !seenAuthors.has(item.id)) { seenAuthors.add(item.id); authors.push(item); }
+        });
+        res.series.forEach((item) => {
+          if (item?.id && !seenSeries.has(item.id)) { seenSeries.add(item.id); series.push(item); }
+        });
+        res.tags.forEach((tag) => {
+          if (tag && !seenTags.has(tag)) { seenTags.add(tag); tags.push(tag); }
+        });
       });
-      this.searchResult = {
-        songs: [],
-        albums: books.map((item) => this._absAlbum(item)),
-        artists: [],
-      };
+      this.searchResult = { books, authors, series, tags };
       return;
     }
     const response = await this._call('search3', {
@@ -486,6 +545,12 @@ export class MainPage extends SunPanelPageElement {
       if (this.tab === 'search') this.loadTab('search');
       return;
     }
+    if (this._isAbs && ['newest', 'albums', 'series', 'favorites'].includes(this.tab)) {
+      this.tabFilter = q;
+      this.selectedSongs = new Set();
+      this.songPage = 0;
+      return;
+    }
     if (!this._isAbs && ['newest', 'albums', 'artists', 'playlists'].includes(this.tab)) {
       this.tabFilter = q;
       this.selectedSongs = new Set();
@@ -531,9 +596,10 @@ export class MainPage extends SunPanelPageElement {
     try {
       if (this._isAbs) {
         const config = this._config();
-        const [item, bookmarks] = await Promise.all([
+        const [item, bookmarks, progress] = await Promise.all([
           absGetItem(this.spCtx.api, config, id),
           absGetBookmarks(this.spCtx.api, config, id).catch(() => []),
+          absGetItemProgress(this.spCtx.api, config, id),
         ]);
         const meta = absBookMeta(item);
         const songs = absItemToSongs(config, item, bookmarks);
@@ -545,7 +611,10 @@ export class MainPage extends SunPanelPageElement {
             .filter(Boolean)
             .join(' · '),
           coverArt: absItemToAlbum(config, item).coverArt,
+          description: meta.description || '',
+          duration: meta.duration,
           songs,
+          progress: absNormalizeProgress(progress),
         };
         this.view = 'detail';
         return;
@@ -1058,6 +1127,7 @@ export class MainPage extends SunPanelPageElement {
     this.spCtx?.api?.window?.open({
       componentName: 'zmusic-config',
       title: this.t('CFG_TITLE_EDIT'),
+      customParam: { widgetId: this._widgetId },
     });
   }
 
@@ -1076,6 +1146,208 @@ export class MainPage extends SunPanelPageElement {
         <div class="book-progress-label">${label}</div>
       </div>
     `;
+  }
+
+  /** 继续收听页点书：按 ABS 服务端进度直接续播对应章节与章节内偏移 */
+  async _continueBook(id) {
+    this.loading = true;
+    this.requestUpdate();
+    try {
+      await player.loadAbsBook(id);
+      this._toast(this.t('ABS_CONTINUE_STARTED'));
+    } catch (error) {
+      this._toast(`${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`);
+      await this.openAlbum(id);
+      return;
+    } finally {
+      this.loading = false;
+      this.requestUpdate();
+    }
+  }
+
+  /** ABS 书籍详情：完全按书籍逻辑展示，不含歌单式批量选择与加入队列 */
+  _absDetail() {
+    const detail = this.detail || {};
+    const list = detail.songs || [];
+    const progress = detail.progress;
+    const currentTime = Math.max(0, Number(progress?.currentTime) || 0);
+    const resumeIndex = list.findIndex((s) =>
+      currentTime >= (Number(s.abs?.startOffset) || 0) && currentTime < (Number(s.abs?.endOffset) || 0));
+    const resumeLabel = resumeIndex >= 0
+      ? this.t('ABS_RESUME_CHAPTER').replace('{chapter}', String(resumeIndex + 1))
+      : this.t('ABS_RESUME_BOOK');
+    return html`
+      <div class="detail-header">
+        <button class="back" @click=${() => this.loadTab(this.tab)}>←</button>
+        <div class="detail-cover">
+          ${this._mainCover(detail.coverArt ? this._cover(detail.coverArt, 240) : '')}
+        </div>
+        <div class="detail-title">
+          <h2>${detail.title || ''}</h2>
+          <div class="album-meta" title=${detail.subtitle || ''}>${detail.subtitle || ''}</div>
+          ${detail.description
+    ? html`<div class="abs-book-desc" title=${detail.description}>${detail.description}</div>`
+    : nothing}
+          ${progress ? this._bookProgress({ progress }) : nothing}
+        </div>
+        <div class="detail-actions">
+          <button class="primary small" @click=${() => this._continueBook(detail.id)}>${resumeLabel}</button>
+          <button class="small" @click=${() => this._playAbsFromStart(detail.id)}>${this.t('ABS_PLAY_FROM_START')}</button>
+        </div>
+      </div>
+      ${this._absChapterList(list, currentTime)}
+    `;
+  }
+
+  /** ABS 章节列表：按服务端进度标注已听完 / 正在听 / 未开始，显示书签 */
+  _absChapterList(list, currentTime) {
+    if (!list || list.length === 0) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+    const pageInfo = this._songPageInfo(list);
+    return html`
+      <div class="track-list abs-chapter-list">
+        ${pageInfo.visible.map((song, localIndex) => {
+    const index = pageInfo.start + localIndex;
+    const start = Number(song.abs?.startOffset) || 0;
+    const end = Number(song.abs?.endOffset) || start + (Number(song.duration) || 0);
+    const finished = end > 0 && currentTime >= end;
+    const inProgress = currentTime >= start && currentTime < end;
+    const chapterPct = inProgress && end > start
+      ? Math.min(100, Math.round((currentTime - start) / (end - start) * 100))
+      : 0;
+    const statusLabel = finished
+      ? this.t('ABS_CHAPTER_FINISHED')
+      : inProgress
+        ? `${this.t('ABS_CHAPTER_IN_PROGRESS')} ${chapterPct}%`
+        : '';
+    return html`
+            <div class="track-row abs-chapter ${finished ? 'finished' : ''} ${inProgress ? 'in-progress' : ''}">
+              <span class="track-index">${index + 1}</span>
+              <button
+                class="track-main"
+                title=${song.title || ''}
+                @click=${() => this._playAbsChapter(index)}
+              >
+                <span class="track-title">${song.title || song.path || '-'}</span>
+                <span class="track-sub">${statusLabel || this.t('ABS_CHAPTER_UNREAD')}</span>
+              </button>
+              ${song.starred
+    ? html`<span class="abs-bookmark" title=${this.t('ABS_BOOKMARK')}>♥</span>`
+    : nothing}
+              <span class="track-duration">${formatDuration(song.duration)}</span>
+            </div>
+          `;
+  })}
+      </div>
+      ${this._trackPageBar(pageInfo)}
+    `;
+  }
+
+  /** 从头播放整本书 */
+  async _playAbsFromStart(id) {
+    try {
+      await player.loadAbsBook(id, { chapterIndex: 0 });
+      this._toast(this.t('ABS_PLAY_FROM_START_TOAST'));
+    } catch (error) {
+      this._toast(`${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`);
+    }
+  }
+
+  /** 点击章节：从该章开头播放，切章前由播放器自动上报上一段进度 */
+  _playAbsChapter(index) {
+    const list = this.detail?.songs || [];
+    if (!list[index]) return;
+    player.playQueue(list, index, {
+      type: 'book',
+      id: this.detail.id,
+      name: this.detail.title,
+    });
+  }
+
+  /** ABS 官方搜索结果：书籍 / 作者 / 系列 / 标签分组，不含歌曲列表与歌单工具条 */
+  _absSearchResult() {
+    const { books = [], authors = [], series = [], tags = [] } = this.searchResult || {};
+    if (books.length + authors.length + series.length + tags.length === 0) {
+      return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+    }
+    return html`
+      ${books.length
+    ? html`<h3>${this.t('ABS_SECTION_BOOKS')}</h3>
+        ${this._albumGrid(books.map((item) => this._absAlbum(item)))}`
+    : nothing}
+      ${authors.length
+    ? html`<h3>${this.t('ABS_SECTION_AUTHORS')}</h3>
+        <div class="artist-grid">
+          ${authors.map((author) => html`
+            <button class="artist-card" @click=${() => this._openAbsAuthor(author.id, author.name)}>
+              <div class="artist-avatar">${(author.name || '?').slice(0, 1)}</div>
+              <div class="album-name" title=${author.name || ''}>${author.name || '-'}</div>
+              <div class="album-meta">${author.numBooks || 0} ${this.t('ABS_BOOK_UNIT')}</div>
+            </button>
+          `)}
+        </div>`
+    : nothing}
+      ${series.length
+    ? html`<h3>${this.t('ABS_SECTION_SERIES')}</h3>
+        <div class="abs-search-pills">
+          ${series.map((item) => html`<button class="small" @click=${() => this._openAbsSeries(item)}>
+            ${item.name || '-'}${item.books?.length ? ` (${item.books.length})` : ''}
+          </button>`)}
+        </div>`
+    : nothing}
+      ${tags.length
+    ? html`<h3>${this.t('ABS_SECTION_TAGS')}</h3>
+        <div class="abs-search-pills">
+          ${tags.map((tag) => html`<button class="small" @click=${() => this._applyAbsTag(tag)}>${tag}</button>`)}
+        </div>`
+    : nothing}
+    `;
+  }
+
+  /** 点击搜索到的作者：GET /api/authors/{id}?include=items,series 展示其书籍 */
+  async _openAbsAuthor(id, name) {
+    this.loading = true;
+    this.requestUpdate();
+    try {
+      const author = await absGetAuthor(this.spCtx.api, this._config(), id);
+      const items = Array.isArray(author?.libraryItems)
+        ? author.libraryItems
+        : Array.isArray(author?.items) ? author.items : [];
+      this.detail = { kind: 'author', id, title: name || author?.name || '' };
+      this.albums = items.map((item) => this._absAlbum(item));
+      this.view = 'abs-author';
+    } catch (error) {
+      this._toast(`${this.t('MAIN_ERROR_PREFIX')}${error?.message || String(error)}`);
+    } finally {
+      this.loading = false;
+      this.requestUpdate();
+    }
+  }
+
+  /** 点击搜索到的系列：展示该系列下的书籍 */
+  _openAbsSeries(series) {
+    const books = Array.isArray(series?.books) ? series.books : [];
+    this.detail = { kind: 'series', id: series?.id, title: series?.name || '' };
+    this.albums = books.map((item) => this._absAlbum(item));
+    this.view = 'abs-author';
+  }
+
+  /** 点击搜索到的标签：切到有声书库并按标签筛选 */
+  async _applyAbsTag(tag) {
+    const value = String(tag || '');
+    this.query = value;
+    this.tab = 'albums';
+    this.view = 'browse';
+    this.tabFilter = '';
+    this.error = '';
+    this.loading = true;
+    this.requestUpdate();
+    try {
+      if (this.albums.length === 0) await this._loadAbsTab('albums');
+      this.tabFilter = value;
+    } finally {
+      this.loading = false;
+      this.requestUpdate();
+    }
   }
 
   _albumGrid(albums) {
@@ -1446,7 +1718,18 @@ export class MainPage extends SunPanelPageElement {
       `;
     }
 
+    if (this._isAbs && this.view === 'abs-author') {
+      return html`
+        <div class="detail-header">
+          <button class="back" @click=${() => this.loadTab('search')}>←</button>
+          <h2>${this.detail?.title || ''}</h2>
+        </div>
+        ${this._albumGrid(this.albums)}
+      `;
+    }
+
     if (this.view === 'detail') {
+      if (this._isAbs) return this._absDetail();
       const detail = this.detail || {};
       const list = detail.songs || [];
       const queued = this._queuedSongKeys();
@@ -1487,7 +1770,10 @@ export class MainPage extends SunPanelPageElement {
 
     if (this._isAbs && this.tab === 'series') return this._seriesGroups();
     if (['newest', 'albums', 'series', 'favorites'].includes(this.tab)) {
-      const { items, active } = this._filterByTabFilter(this.albums, ['name', 'artist']);
+      const fields = this._isAbs
+        ? ['name', 'artist', 'subtitle', 'series', 'tags']
+        : ['name', 'artist'];
+      const { items, active } = this._filterByTabFilter(this.albums, fields);
       return html`
         ${active ? this._filterBanner(this.albums.length, items.length) : nothing}
         ${this._albumGrid(items)}
@@ -1533,6 +1819,7 @@ export class MainPage extends SunPanelPageElement {
     }
     if (this.tab === 'search') {
       if (!this.searchResult) return html`<div class="empty">${this.t('MAIN_EMPTY')}</div>`;
+      if (this._isAbs) return this._absSearchResult();
       return html`
         ${this.searchResult.albums.length
     ? html`<h3>${this._t('MAIN_SECTION_ALBUMS')}</h3>${this._albumGrid(this.searchResult.albums)}`
@@ -2315,6 +2602,37 @@ export class MainPage extends SunPanelPageElement {
           .track-row:hover {
             background: var(--panel);
           }
+          .abs-chapter.in-progress {
+            background: rgba(37, 99, 235, 0.12);
+          }
+          .abs-chapter.in-progress .track-title,
+          .abs-chapter.in-progress .track-sub,
+          .abs-bookmark {
+            color: #2563eb;
+          }
+          .abs-chapter.finished .track-title,
+          .abs-chapter.finished .track-sub {
+            color: var(--muted);
+          }
+          .abs-bookmark {
+            font-size: 13px;
+            flex-shrink: 0;
+          }
+          .abs-book-desc {
+            font-size: 11px;
+            line-height: 1.5;
+            color: var(--muted);
+            margin-top: 4px;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+          }
+          .abs-search-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+          }
           .track-index {
             width: 24px;
             text-align: right;
@@ -2628,6 +2946,28 @@ export class MainPage extends SunPanelPageElement {
             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
             max-width: 90%;
             text-align: center;
+          }
+          .playback-error {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 16px;
+            background: rgba(185, 28, 28, 0.94);
+            color: #fff;
+            font-size: 13px;
+            line-height: 1.5;
+            border-top: 1px solid rgba(255, 255, 255, 0.2);
+            z-index: 55;
+          }
+          .playback-error button {
+            flex: none;
+            border: 1px solid rgba(255, 255, 255, 0.5);
+            background: transparent;
+            color: #fff;
+            border-radius: 6px;
+            padding: 2px 8px;
+            cursor: pointer;
           }
           .empty,
           .error-box {
@@ -3017,7 +3357,7 @@ export class MainPage extends SunPanelPageElement {
             <input
               type="text"
               .value=${this.query}
-              placeholder=${this.t('MAIN_SEARCH_PLACEHOLDER')}
+              placeholder=${this.t(this._isAbs ? 'MAIN_SEARCH_PLACEHOLDER_ABS' : 'MAIN_SEARCH_PLACEHOLDER')}
               @input=${(event) => {
     this.query = event.target.value;
   }}
@@ -3031,6 +3371,12 @@ export class MainPage extends SunPanelPageElement {
         </div>
 
         <div class="content">${this._renderContent()}</div>
+        ${this.playback?.error && this.playback.error !== this.dismissedPlaybackError
+    ? html`<div class="playback-error" role="alert">
+              <span>${this.playback.error}</span>
+              <button @click=${() => { this.dismissedPlaybackError = this.playback.error; }}>✕</button>
+            </div>`
+    : nothing}
         ${this._playerBar()}
         ${this._modals()}
         ${this.toast ? html`<div class="toast">${this.toast}</div>` : nothing}

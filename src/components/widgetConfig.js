@@ -60,9 +60,10 @@ export class WidgetConfig extends SunPanelPageElement {
     this.editingLibrary = 'lib1';
   }
 
-  async onInitialized({ widgetInfo } = {}) {
+  async onInitialized({ widgetInfo, customParam } = {}) {
     this.widgetInfo = widgetInfo || null;
-    const saved = await loadConfig(this.spCtx?.api);
+    this._widgetId = customParam?.widgetId || widgetInfo?.widgetId || '';
+    const saved = await loadConfig(this.spCtx?.api, this._widgetId);
     const widgetConfig = widgetInfo?.config || {};
     this.form = normalizeConfig({
       ...EMPTY_CONFIG,
@@ -166,7 +167,7 @@ export class WidgetConfig extends SunPanelPageElement {
       const form = normalizeConfig({ ...this.form, connectionCollapsed: collapsed });
       // 先同步切换卡片，等浏览器实际绘制出新状态后再写入平台存储
       // （平台数据保存可能短暂阻塞主线程：单帧 rAF 在绘制前就会恢复执行，需等第二帧）
-      const refreshPromise = player.refreshConfig(form);
+      const refreshPromise = player.refreshConfig(form, this._widgetId);
       await new Promise((resolve) => {
         const timer = this.spCtx?.api?.timer;
         let settled = false;
@@ -190,7 +191,7 @@ export class WidgetConfig extends SunPanelPageElement {
       });
       // 卡片配置写入与全局配置写入互不依赖：并行发出，缩短保存总耗时
       const previousWidgetInfo = this.widgetInfo;
-      const saveTasks = [refreshPromise, saveConfig(this.spCtx.api, form)];
+      const saveTasks = [refreshPromise, saveConfig(this.spCtx.api, form, this._widgetId)];
       if (this.widgetInfo && this.widgetInfo.widgetId) {
         saveTasks.push(this.spCtx.api.widget.save({
           ...this.widgetInfo,
@@ -231,8 +232,8 @@ export class WidgetConfig extends SunPanelPageElement {
     } catch (error) {
       // 持久化失败时将卡片恢复为平台已保存的配置，避免界面与存储不一致
       try {
-        const persisted = await loadConfig(this.spCtx?.api);
-        if (persisted) await player.refreshConfig(persisted);
+        const persisted = await loadConfig(this.spCtx?.api, this._widgetId);
+        if (persisted) await player.refreshConfig(persisted, this._widgetId);
       } catch {
         // 回滚失败不影响错误提示
       }

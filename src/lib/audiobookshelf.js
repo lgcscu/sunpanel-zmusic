@@ -174,6 +174,32 @@ export async function absGetSeries(api, config, libraryId, limit = 100) {
   return Array.isArray(data?.results) ? data.results : [];
 }
 
+/**
+ * 官方库内搜索：GET /api/libraries/{id}/search?q=<query>&limit=N
+ * 返回 book（或 podcast）、authors、series、tags 四类，与 ABS 网页端搜索一致
+ */
+export async function absSearchLibrary(api, config, libraryId, query, limit = 40) {
+  const q = String(query || '').trim();
+  if (!q) return { books: [], authors: [], series: [], tags: [] };
+  const params = new URLSearchParams({ q, limit: String(limit) });
+  const data = await absCall(api, config,
+    `/api/libraries/${encodeURIComponent(libraryId)}/search?${params.toString()}`);
+  const rawBooks = Array.isArray(data?.book)
+    ? data.book
+    : Array.isArray(data?.podcast) ? data.podcast : [];
+  return {
+    books: rawBooks.map((entry) => entry?.libraryItem || entry).filter(Boolean),
+    authors: Array.isArray(data?.authors) ? data.authors : [],
+    series: Array.isArray(data?.series) ? data.series : [],
+    tags: Array.isArray(data?.tags) ? data.tags : [],
+  };
+}
+
+/** 作者详情：GET /api/authors/{id}?include=items,series */
+export async function absGetAuthor(api, config, authorId) {
+  return absCall(api, config, `/api/authors/${encodeURIComponent(authorId)}?include=items,series`);
+}
+
 /** 全部书签（收藏） */
 export async function absGetAllBookmarks(api, config) {
   const data = await absCall(api, config, '/api/me/bookmarks');
@@ -196,6 +222,15 @@ export async function absGetAllProgress(api, config) {
   return Array.isArray(data?.mediaProgress) ? data.mediaProgress : [];
 }
 
+/** 单本书进度：GET /api/me/progress/{libraryItemId}，续播与章节进度用 */
+export async function absGetItemProgress(api, config, itemId) {
+  try {
+    return await absCall(api, config, `/api/me/progress/${encodeURIComponent(itemId)}`);
+  } catch {
+    return null;
+  }
+}
+
 /** 归一化单条进度：兼容 0~1 与 0~100 两种 progress 表示，并用 currentTime/duration 兜底 */
 export function absNormalizeProgress(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -216,6 +251,20 @@ export function absNormalizeProgress(raw) {
     lastUpdate: Number(raw.lastUpdate) || 0,
     hideFromContinueListening: Boolean(raw.hideFromContinueListening),
   };
+}
+
+/**
+ * 判断一本书是否已听完（或已从继续收听隐藏）。
+ * ABS 在剩余不足 10 秒时标记 isFinished，但部分历史进度只有 currentTime/duration，
+ * 因此同时用百分比与剩余时长兜底，避免「继续收听」里出现已听完的书籍。
+ */
+export function absIsFinished(raw) {
+  const p = absNormalizeProgress(raw);
+  if (!p) return false;
+  if (p.isFinished || p.hideFromContinueListening) return true;
+  if (p.percent >= 99.5) return true;
+  if (p.duration > 0 && p.currentTime >= p.duration - 10) return true;
+  return false;
 }
 
 /**
@@ -316,6 +365,8 @@ export function absItemToSongs(config, item, bookmarks = []) {
         endOffset: end,
         contentUrl: track.contentUrl || '',
         ino: track.ino || '',
+        format: track.format || '',
+        mimeType: track.mimeType || '',
         duration: meta.duration,
         coverUrl: cover,
         hasCover: Boolean(absCoverUrl(config, item)),

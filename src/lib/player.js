@@ -13,6 +13,7 @@ import {
   getCoverUrl,
   coverUrlCandidates,
   loadConfig,
+  peekConfigCache,
   normalizeConfig,
   subsonicCall,
   clearUrlCache,
@@ -30,9 +31,11 @@ import {
   absDeleteBookmark,
   absPatchProgress,
   absGetItemsInProgress,
+  absGetAllProgress,
   absSongStreamUrl,
   absItemToSongs,
   absBookMeta,
+  absIsFinished,
 } from './audiobookshelf.js';
 import { parseStructuredLyrics, parseLegacyLyrics, normalizeLyricsLines } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
@@ -64,6 +67,8 @@ const initialState = {
   timer: emptyTimer(),
   /** 配置版本号：设置页保存后自增，卡片据此立即同步外观与媒体库图标 */
   configRevision: 0,
+  /** 当前生效配置所属的卡片 ID；卡片据此过滤其他卡片的广播 */
+  configWidgetId: '',
 };
 
 function emptyTimer() {
@@ -259,12 +264,41 @@ function scheduleAutoResume(delay = 0) {
   }
 }
 
+/** 浏览器原生 <audio> 不支持的容器/编码（WMA/ASF 在 Chrome 中无解码器） */
+const UNSUPPORTED_AUDIO_MESSAGE =
+  '此章节为 WMA/ASF 格式，Chrome 不支持播放；请在 Audiobookshelf 服务端将音频转为 MP3/M4A 后重试';
+
+function isUnsupportedAudioFormat(song, url = '') {
+  const fmt = [
+    song?.abs?.format,
+    song?.abs?.mimeType,
+    song?.abs?.contentUrl,
+    url,
+  ].filter(Boolean).join(' ').toLowerCase();
+  return /wma|asf|wmav2|x-ms-wma|\.wma\b|\.asf\b/i.test(fmt);
+}
+
+/** 明确告知用户无法解码，不再做无效重连，也不被「自动播放被阻止」覆盖 */
+function reportUnsupportedAudio() {
+  autoResumePending = false;
+  cancelStreamRetry();
+  cancelFade();
+  pauseIntent = false;
+  state.playing = false;
+  state.error = UNSUPPORTED_AUDIO_MESSAGE;
+  emit();
+}
+
 /** 流异常时按原进度重连一次，仍失败才向用户报错 */
 function reconnectStream() {
   if (!state.playing || !currentSong() || streamRetryCount >= 1) {
     state.playing = false;
     state.error = '音频加载失败，请检查「播放地址」是否可被浏览器访问';
     emit();
+    return;
+  }
+  if (isUnsupportedAudioFormat(currentSong())) {
+    reportUnsupportedAudio();
     return;
   }
   streamRetryCount += 1;
@@ -808,8 +842,38 @@ function resolveStreamUrl(song) {
   return getStreamUrl(state.config, song.id);
 }
 
-/** 定时上报播放进度到 ABS（每 15 秒一次），失败静默不影响播放 */
+/** 定时上报播放进度到 ABS（每 15 秒一次），失败退避重试，保证跨设备收听进度一致 */
 let lastProgressReport = 0;
+let progressRetryTimer = null;
+let progressRetryCount = 0;
+let pendingProgressSnapshot = null;
+
+function sendAbsProgress(snapshot) {
+  if (!api || !state.config || !snapshot) return;
+  absPatchProgress(api, state.config, snapshot.itemId, snapshot.currentTime, snapshot.duration)
+    .then(() => {
+      progressRetryCount = 0;
+      if (pendingProgressSnapshot?.itemId === snapshot.itemId) pendingProgressSnapshot = null;
+    })
+    .catch(() => {
+      // 失败保留最新进度快照，用平台定时器退避重试；不阻塞播放
+      pendingProgressSnapshot = snapshot;
+      if (progressRetryCount >= 3) return;
+      progressRetryCount += 1;
+      if (progressRetryTimer != null) {
+        api?.timer?.clearTimeout?.(progressRetryTimer);
+        progressRetryTimer = null;
+      }
+      const delay = Math.min(8000, 1000 * 2 ** (progressRetryCount - 1));
+      if (api?.timer?.setTimeout) {
+        progressRetryTimer = api.timer.setTimeout(() => {
+          progressRetryTimer = null;
+          if (pendingProgressSnapshot) sendAbsProgress(pendingProgressSnapshot);
+        }, delay);
+      }
+    });
+}
+
 function reportAbsProgress(force = false) {
   if (!isAbs() || !api || !state.config) return;
   const song = currentSong();
@@ -818,8 +882,11 @@ function reportAbsProgress(force = false) {
   const now = Date.now();
   if (!force && now - lastProgressReport < 15000) return;
   lastProgressReport = now;
-  absPatchProgress(api, state.config, abs.itemId, currentBookTime(song), abs.duration)
-    .catch(() => {});
+  sendAbsProgress({
+    itemId: abs.itemId,
+    currentTime: currentBookTime(song),
+    duration: abs.duration,
+  });
 }
 
 /** 载入当前书籍的书签，用于点亮红心 */
@@ -837,6 +904,12 @@ async function loadAbsBookmarks(song = currentSong()) {
 
 function ensureAudio() {
   if (audio) return audio;
+  // 切到后台时浏览器可能限流 timeupdate，离场前强制把当前收听位置同步回 ABS
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && isAbs()) reportAbsProgress(true);
+    });
+  }
   audio = document.createElement('audio');
   audio.preload = 'auto';
   audio.style.display = 'none';
@@ -910,6 +983,13 @@ function ensureAudio() {
     goTo(1, true);
   });
   audio.addEventListener('error', () => {
+    const code = audio.error?.code;
+    const song = currentSong();
+    // MEDIA_ERR_SRC_NOT_SUPPORTED：浏览器无法解码（如 WMA/ASF），重连不会解决，直接给出明确提示
+    if (code === 4 || isUnsupportedAudioFormat(song)) {
+      reportUnsupportedAudio();
+      return;
+    }
     if (autoResumePending || state.playing) {
       autoResumePending = false;
       reconnectStream();
@@ -1043,10 +1123,25 @@ function libraryFingerprint(library) {
   ].join('|');
 }
 
+/**
+ * 激活指定卡片的配置：播放状态仍为全局单实例，连接与外观按卡片隔离。
+ * 缓存命中时同步切换生效配置，保证卡片点击捕获阶段先于按钮回调生效。
+ */
+export function activateWidget(widgetId = '') {
+  if (!widgetId) return Promise.resolve(null);
+  const cached = peekConfigCache(widgetId);
+  if (cached) {
+    if (state.configWidgetId === widgetId && state.config === cached) return Promise.resolve(cached);
+    return Promise.resolve(refreshConfig(cached, widgetId));
+  }
+  return loadConfig(api, widgetId).then((cfg) => (cfg ? refreshConfig(cfg, widgetId) : null));
+}
+
 /** 设置页保存后立即刷新：可传入刚保存的明文配置，省去一次异步读取，卡片即时同步 */
-export async function refreshConfig(savedConfig = null) {
+export async function refreshConfig(savedConfig = null, widgetId = '') {
   const previous = state.config;
-  const nextConfig = savedConfig ? normalizeConfig(savedConfig) : await loadConfig(api);
+  const nextConfig = savedConfig ? normalizeConfig(savedConfig) : await loadConfig(api, widgetId);
+  state.configWidgetId = widgetId;
   const oldSlot = previous?.activeLibrary || 'lib1';
   const newSlot = nextConfig?.activeLibrary || 'lib1';
   const changed =
@@ -1162,6 +1257,121 @@ export async function refreshConfig(savedConfig = null) {
 
 export function getState() {
   return { ...state };
+}
+
+/** 按指定卡片配置校验槽位快照指纹，避免其他卡片的连接切换导致本卡快照失效 */
+function snapshotMatchesConfig(slot, snap, config) {
+  if (!snap || typeof snap !== 'object' || snap.slot !== slot) return false;
+  const library = config?.libraries?.[slot] || config || slotLibrary(slot);
+  const fingerprint = libraryFingerprint(library);
+  if (!fingerprint || snap.fingerprint !== fingerprint) return false;
+  const abs = isAbsConfig(library) || slot === 'lib3';
+  return (snap.type === 'audiobookshelf') === abs;
+}
+
+/**
+ * 获取某个媒体库槽位的展示视图（不改动全局播放器），供未激活卡片独立显示各自的最近内容。
+ * 单 <audio> 的限制不变：真正出声仍由当前激活卡片驱动。
+ */
+export function getSlotView(slot, config = null) {
+  if (!slot) return null;
+  const snap = snapshotMatchesConfig(slot, recentMemory[slot], config)
+    ? recentMemory[slot]
+    : null;
+  if (!snap) return null;
+  const library = config?.libraries?.[slot] || config || slotLibrary(slot);
+  const abs = isAbsConfig(library) || snap.type === 'audiobookshelf';
+  const queue = Array.isArray(snap.queue) ? snap.queue : [];
+  if (abs) {
+    if (!snap.itemId || queue.length === 0) return null;
+    const at = Number(snap.currentTime) || 0;
+    let index = Number.isInteger(snap.index) ? snap.index : 0;
+    let startAt = 0;
+    if (at > 0) {
+      const found = queue.findIndex((s) => at >= (Number(s.abs?.startOffset) || 0)
+        && at < (Number(s.abs?.endOffset) || 0));
+      if (found >= 0) {
+        index = found;
+        startAt = Math.max(0, at - (Number(queue[found].abs?.startOffset) || 0));
+      }
+    }
+    index = Math.max(0, Math.min(index, queue.length - 1));
+    return {
+      queue,
+      index,
+      currentTime: startAt,
+      duration: Number(queue[index]?.duration) || 0,
+      source: {
+        type: 'book',
+        id: snap.itemId,
+        name: snap.source?.name || '',
+        songs: queue,
+      },
+      bookmarks: [],
+      error: '',
+      config: library,
+      libraryType: 'audiobookshelf',
+    };
+  }
+  const index = Math.max(0, Math.min(Number.isInteger(snap.index) ? snap.index : 0, queue.length - 1));
+  return {
+    queue,
+    index,
+    currentTime: Number(snap.currentTime) || 0,
+    duration: Number(queue[index]?.duration) || 0,
+    source: snap.source ? { ...snap.source, songs: queue } : null,
+    bookmarks: [],
+    error: '',
+    config: library,
+    libraryType: 'subsonic',
+  };
+}
+
+/**
+ * 有声书卡片默认展示：取 ABS「继续收听」中最近更新的一本，按服务端进度定位章节，
+ * 仅生成展示视图，不改动全局播放器；点卡片播放键时再由 loadAbsBook 真正续播。
+ */
+export async function fetchAbsContinueView(config = null) {
+  const cfg = config && isAbsConfig(config) ? config : state.config;
+  if (!api || !cfg || !isAbsConfig(cfg)) return null;
+  const items = await absGetItemsInProgress(api, cfg, 20);
+  const progressList = await absGetAllProgress(api, cfg).catch(() => []);
+  const progressMap = new Map(progressList.map((p) => [p.libraryItemId, p]));
+  const candidates = items
+    .map((li) => ({ itemId: li.id, progress: progressMap.get(li.id) }))
+    .filter((entry) => entry.progress
+      && !absIsFinished(entry.progress)
+      && Number(entry.progress.currentTime) > 0)
+    .sort((a, b) => (Number(b.progress.lastUpdate) || 0) - (Number(a.progress.lastUpdate) || 0));
+  const chosen = candidates[0] || null;
+  if (!chosen) return null;
+  const [item, bookmarks] = await Promise.all([
+    absGetItem(api, cfg, chosen.itemId),
+    absGetBookmarks(api, cfg, chosen.itemId).catch(() => []),
+  ]);
+  const songs = absItemToSongs(cfg, item, bookmarks);
+  if (songs.length === 0) return null;
+  const time = Number(chosen.progress.currentTime) || 0;
+  let index = 0;
+  let startAt = 0;
+  const found = songs.findIndex((s) => time >= (Number(s.abs?.startOffset) || 0)
+    && time < (Number(s.abs?.endOffset) || 0));
+  if (found >= 0) {
+    index = found;
+    startAt = Math.max(0, time - (Number(songs[found].abs?.startOffset) || 0));
+  }
+  const meta = absBookMeta(item);
+  return {
+    queue: songs,
+    index,
+    currentTime: startAt,
+    duration: Number(songs[index]?.duration) || 0,
+    source: { type: 'book', id: chosen.itemId, name: meta.title, songs },
+    bookmarks,
+    error: '',
+    config: cfg,
+    libraryType: 'audiobookshelf',
+  };
 }
 
 /** 实时播放时钟：直接读取 audio.currentTime，与 UI 的 0.25s 节流 emit 解耦 */
@@ -1388,13 +1598,19 @@ export function playCurrent() {
     streamRetryCount = 0;
     cancelStreamRetry();
   }
+  const streamUrl = resolveStreamUrl(song);
+  // 已知浏览器无法解码的格式直接给出明确提示，不让 <audio> 静默报错或被自动播放提示覆盖
+  if (isUnsupportedAudioFormat(song, streamUrl)) {
+    reportUnsupportedAudio();
+    return;
+  }
   scheduleLyrics(song);
   ensureSongCover(song);
   if (isAbs()) loadAbsBookmarks(song);
   try {
     const element = ensureAudio();
     element.loop = shouldUseNativeLoop();
-    element.src = resolveStreamUrl(song);
+    element.src = streamUrl;
     element.volume = state.fadeInOut ? 0 : state.volume;
     if (startAt > 0) {
       const applyStart = () => {
@@ -1420,7 +1636,13 @@ export function playCurrent() {
     const result = element.play();
     if (state.fadeInOut) fadeVolume(state.volume, 600);
     if (result && typeof result.catch === 'function') {
-      result.catch(() => {
+      result.catch((err) => {
+        // NotSupportedError / MEDIA_ERR_SRC_NOT_SUPPORTED 是解码失败，不是自动播放受限
+        if (err?.name === 'NotSupportedError' || element.error?.code === 4
+          || isUnsupportedAudioFormat(song, streamUrl)) {
+          reportUnsupportedAudio();
+          return;
+        }
         state.error = '浏览器阻止了自动播放，请手动点击播放按钮';
         cancelFade();
         element.volume = state.volume;
@@ -1832,10 +2054,11 @@ export function coverUrlForSong(song, size = 300) {
 }
 
 /** 封面地址候选（主地址失败时切备选地址），供卡片 <img> 自动重试 */
-export function coverCandidatesForSong(song, size = 300) {
-  if (!song || !state.config || !song.coverArt) return [];
-  if (isAbs()) return [song.coverArt];
-  return coverUrlCandidates(state.config, song.coverArt, size);
+export function coverCandidatesForSong(song, size = 300, config = null) {
+  const cfg = config || state.config;
+  if (!song || !cfg || !song.coverArt) return [];
+  if (isAbsConfig(cfg) || song.abs) return [song.coverArt];
+  return coverUrlCandidates(cfg, song.coverArt, size);
 }
 
 export function currentCoverUrl(size = 300) {
@@ -2325,6 +2548,8 @@ export async function toggleCurrentStarred() {
 /** 组件卸载时调用；所有订阅者离开后释放音频资源 */
 export function unsubscribe(listener) {
   listeners.delete(listener);
+  // 组件卸载/页面离开前同步一次收听进度，避免最后几十秒未落库
+  if (isAbs()) reportAbsProgress(true);
   if (listeners.size > 0) return;
   stopTimerTick();
   cancelStreamRetry();
