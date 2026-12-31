@@ -21,6 +21,9 @@ export function configKeyFor(widgetId) {
     : CONFIG_KEY;
 }
 export const LIBRARY_SLOTS = ['lib1', 'lib2', 'lib3'];
+/** 有声书快退/快进步长范围（秒）：15–90 秒内可设任意整数 */
+export const ABS_SKIP_MIN = 15;
+export const ABS_SKIP_MAX = 90;
 
 export const DEFAULT_LIBRARY = {
   /** subsonic = 极音乐/Navidrome（账号密码），audiobookshelf = 官方 API（Bearer Token） */
@@ -31,6 +34,10 @@ export const DEFAULT_LIBRARY = {
   password: '',
   /** Audiobookshelf 用户 API Token（config → users → 点击账号可见） */
   token: '',
+  /** Audiobookshelf 快退/快进步长（秒），15–90 秒任意整数 */
+  absSkipSeconds: 15,
+  /** 音乐媒体库（1 / 2）卡片是否显示歌词区 */
+  showLyrics: true,
 };
 
 const DEFAULT_CONFIG = {
@@ -46,15 +53,18 @@ const DEFAULT_CONFIG = {
   cardSolidOpacity: 100,
   showCover: true,
   showControls: true,
-  autoOpen: false,
   coverStyle: 'square',
   showLyrics: true,
   showFavorite: true,
-  cardTone: 'system',
+  cardTone: 'cover',
   cardRadius: 'system',
   controlsMode: 'hover',
   brandIcon: 'zmusic',
   connectionCollapsed: false,
+  /** 小爱音箱投放配置区默认折叠（与连接设置一致的折叠项） */
+  speakerCollapsed: true,
+  /** 小爱音箱桥接服务配置（仅存地址与令牌，小米凭据只存 NAS 桥接服务本地） */
+  speaker: { enabled: false, bridgeUrl: '', bridgeToken: '', deviceId: '' },
 };
 
 /** 槽位类型固定：1 / 2 只走 Subsonic 兼容协议，3 只走 Audiobookshelf 官方 API */
@@ -71,7 +81,18 @@ function normalizeLibrary(raw, defaults = {}) {
   const type = defaults.type
     || ((value.username || value.password) ? 'subsonic' : value.type)
     || 'subsonic';
-  return { ...DEFAULT_LIBRARY, ...defaults, ...value, type };
+  const rawSkip = Number(value.absSkipSeconds);
+  const skip = Number.isFinite(rawSkip)
+    ? Math.min(ABS_SKIP_MAX, Math.max(ABS_SKIP_MIN, Math.round(rawSkip)))
+    : DEFAULT_LIBRARY.absSkipSeconds;
+  return {
+    ...DEFAULT_LIBRARY,
+    ...defaults,
+    ...value,
+    type,
+    showLyrics: value.showLyrics !== false,
+    absSkipSeconds: skip,
+  };
 }
 
 /**
@@ -96,11 +117,17 @@ export function normalizeConfig(raw) {
   const activeLibrary = LIBRARY_SLOTS.includes(merged.activeLibrary)
     ? merged.activeLibrary
     : 'lib1';
+  const cardTone = merged.cardTone === 'solid' ? 'solid' : 'cover';
   return {
     ...merged,
+    cardTone,
     activeLibrary,
     libraries,
     ...libraries[activeLibrary],
+    speaker: {
+      ...DEFAULT_CONFIG.speaker,
+      ...(merged.speaker && typeof merged.speaker === 'object' ? merged.speaker : {}),
+    },
   };
 }
 

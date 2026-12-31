@@ -7,8 +7,11 @@ import {
   isConfigured,
   normalizeConfig,
   LIBRARY_SLOTS,
+  ABS_SKIP_MIN,
+  ABS_SKIP_MAX,
 } from '../lib/subsonic.js';
 import * as player from '../lib/player.js';
+import { normalizeSpeaker, speakerDevices } from '../lib/speaker.js';
 import { absTestConnection } from '../lib/audiobookshelf.js';
 import { BRAND_ICON_CHOICES, BRAND_ICONS, LIBRARY_PRESETS, SLOT_BRAND, CARD_COLOR_SWATCHES } from '../lib/brand-icons.js';
 import {
@@ -44,7 +47,10 @@ export class WidgetConfig extends SunPanelPageElement {
     message: { type: String, attribute: false },
     updateInfo: { type: Object, attribute: false },
     connectionsExpanded: { type: Boolean, attribute: false },
+    speakerExpanded: { type: Boolean, attribute: false },
     editingLibrary: { type: String, attribute: false },
+    speakerDevices: { type: Array, attribute: false },
+    speakerStatusMsg: { type: String, attribute: false },
   };
 
   constructor() {
@@ -57,7 +63,11 @@ export class WidgetConfig extends SunPanelPageElement {
     this.message = '';
     this.updateInfo = null;
     this.connectionsExpanded = true;
+    this.speakerExpanded = false;
     this.editingLibrary = 'lib1';
+    this.controlLibrary = 'lib1';
+    this.speakerDevices = [];
+    this.speakerStatusMsg = '';
   }
 
   async onInitialized({ widgetInfo, customParam } = {}) {
@@ -70,7 +80,6 @@ export class WidgetConfig extends SunPanelPageElement {
       ...(saved || {}),
       showCover: widgetConfig.showCover ?? saved?.showCover ?? true,
       showControls: widgetConfig.showControls ?? saved?.showControls ?? true,
-      autoOpen: widgetConfig.autoOpen ?? saved?.autoOpen ?? false,
       coverStyle: ['square', 'vinyl', 'disc'].includes(widgetConfig.coverStyle)
         ? widgetConfig.coverStyle
         : ['square', 'vinyl', 'disc'].includes(saved?.coverStyle)
@@ -78,18 +87,21 @@ export class WidgetConfig extends SunPanelPageElement {
           : 'square',
       showLyrics: widgetConfig.showLyrics ?? saved?.showLyrics ?? true,
       showFavorite: widgetConfig.showFavorite ?? saved?.showFavorite ?? true,
-      cardTone: widgetConfig.cardTone ?? saved?.cardTone ?? 'system',
+      cardTone: (widgetConfig.cardTone ?? saved?.cardTone) === 'solid' ? 'solid' : 'cover',
       cardRadius: widgetConfig.cardRadius ?? saved?.cardRadius ?? 'system',
-      controlsMode: widgetConfig.controlsMode ?? saved?.controlsMode ?? 'hover',
       brandIcon: widgetConfig.brandIcon ?? saved?.brandIcon ?? 'auto',
       cardSolidColor: widgetConfig.cardSolidColor ?? saved?.cardSolidColor ?? '#101827',
       cardSolidOpacity: widgetConfig.cardSolidOpacity ?? saved?.cardSolidOpacity ?? 100,
       connectionCollapsed: widgetConfig.connectionCollapsed ?? saved?.connectionCollapsed ?? false,
+      speakerCollapsed: widgetConfig.speakerCollapsed ?? saved?.speakerCollapsed ?? true,
     });
     // 未配置任何一个媒体库时保持展开；已配置且用户上次保存为折叠时默认收起
     const configured = LIBRARY_SLOTS.some((slot) => isConfigured(this.form.libraries[slot]));
     this.connectionsExpanded = configured ? !this.form.connectionCollapsed : true;
+    // 小爱音箱投放为可选项，默认折叠，展开 / 收起状态随保存记住
+    this.speakerExpanded = !this.form.speakerCollapsed;
     this.editingLibrary = this.form.activeLibrary;
+    this.controlLibrary = this.form.activeLibrary;
     this.requestUpdate();
     this._checkUpdate();
   }
@@ -121,6 +133,88 @@ export class WidgetConfig extends SunPanelPageElement {
   _selectLibrary(slot) {
     this.form = normalizeConfig({ ...this.form, activeLibrary: slot });
     this.editingLibrary = slot;
+    this.controlLibrary = slot;
+  }
+
+  /** 设置有声书快退/快进秒数：限制在 15–90 秒内取整 */
+  _setAbsSkip(slot, raw) {
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return;
+    const seconds = Math.min(ABS_SKIP_MAX, Math.max(ABS_SKIP_MIN, Math.round(value)));
+    if (seconds === Number(this.form.libraries[slot]?.absSkipSeconds)) return;
+    this._updateLibrary(slot, 'absSkipSeconds', seconds);
+  }
+
+  /** 媒体库 1 / 2 的歌词显示开关（紧凑一行：标题在左，开关在右） */
+  _lyricsSwitch(slot) {
+    const on = this.form.libraries[slot]?.showLyrics !== false;
+    return html`<label class="switch-row">
+      <input
+        type="checkbox"
+        .checked=${on}
+        @change=${(event) => this._updateLibrary(slot, 'showLyrics', event.target.checked)}
+      />
+      <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+      <span class="switch-text">${this.t(on ? 'CFG_SWITCH_ON' : 'CFG_SWITCH_OFF')}</span>
+    </label>`;
+  }
+
+  /** 媒体库 3（Audiobookshelf）快退 / 快进步长：15 秒（默认）/ 30 / 45 / 60 快捷选项 + 15–90 秒自定义输入 */
+  _absSkipRow(slot) {
+    const raw = Number(this.form.libraries[slot]?.absSkipSeconds);
+    const absSkip = Math.min(ABS_SKIP_MAX, Math.max(ABS_SKIP_MIN, Math.round(Number.isFinite(raw) ? raw : ABS_SKIP_MIN)));
+    return html`<div class="skip-presets">
+      ${[15, 30, 45, 60].map((seconds) => html`<button
+        type="button"
+        class="skip-chip ${absSkip === seconds ? 'active' : ''}"
+        @click=${() => this._setAbsSkip(slot, seconds)}
+      >${seconds}S</button>`)}
+      <label class="skip-custom" title=${this.t('CFG_SKIP_CUSTOM')}>
+        <input
+          type="number"
+          class="skip-num"
+          min=${ABS_SKIP_MIN}
+          max=${ABS_SKIP_MAX}
+          step="1"
+          inputmode="numeric"
+          aria-label=${this.t('CFG_SKIP_CUSTOM')}
+          .value=${String(absSkip)}
+          @change=${(event) => {
+    this._setAbsSkip(slot, event.target.value);
+    event.target.value = String(this.form.libraries[slot]?.absSkipSeconds ?? ABS_SKIP_MIN);
+  }}
+        />
+        <span class="skip-unit">${this.t('CFG_SKIP_UNIT')}</span>
+      </label>
+    </div>`;
+  }
+
+  /** 卡片设置 ·「播放控件」：按所选媒体库只展示该库的控件选项，标题与控件同行排布 */
+  _cardLibraryOptions() {
+    const slot = LIBRARY_SLOTS.includes(this.controlLibrary) ? this.controlLibrary : 'lib1';
+    return html`
+      <span class="sub-label">${this.t('CFG_LABEL_PLAYBACK_CONTROLS')}</span>
+      <div class="ctrl-card">
+        <div class="ctrl-tabs" role="tablist">
+          ${LIBRARY_SLOTS.map((s, index) => html`<button
+            type="button"
+            role="tab"
+            aria-selected=${slot === s}
+            class="ctrl-tab ${slot === s ? 'active' : ''}"
+            @click=${() => { this.controlLibrary = s; this.requestUpdate(); }}
+          >${this.t('CFG_LIBRARY_TITLE')} ${index + 1}</button>`)}
+        </div>
+        ${slot === 'lib3'
+    ? html`<div class="ctrl-row">
+            <span class="ctrl-name">${this.t('CFG_LABEL_ABS_SKIP')}</span>
+            <div class="ctrl-value">${this._absSkipRow(slot)}</div>
+          </div>`
+    : html`<div class="ctrl-row">
+            <span class="ctrl-name">${this.t('CFG_LABEL_LYRICS_SWITCH')}</span>
+            <div class="ctrl-value">${this._lyricsSwitch(slot)}</div>
+          </div>`}
+      </div>
+    `;
   }
 
   async _testConnection(slot) {
@@ -164,7 +258,8 @@ export class WidgetConfig extends SunPanelPageElement {
     this.requestUpdate();
     try {
       const collapsed = !this.connectionsExpanded;
-      const form = normalizeConfig({ ...this.form, connectionCollapsed: collapsed });
+      const speakerCollapsed = !this.speakerExpanded;
+      const form = normalizeConfig({ ...this.form, connectionCollapsed: collapsed, speakerCollapsed });
       // 先同步切换卡片，等浏览器实际绘制出新状态后再写入平台存储
       // （平台数据保存可能短暂阻塞主线程：单帧 rAF 在绘制前就会恢复执行，需等第二帧）
       const refreshPromise = player.refreshConfig(form, this._widgetId);
@@ -199,18 +294,17 @@ export class WidgetConfig extends SunPanelPageElement {
             ...(this.widgetInfo.config || {}),
             showCover: form.showCover,
             showControls: form.showControls,
-            autoOpen: form.autoOpen,
             coverStyle: form.coverStyle,
             showLyrics: form.showLyrics,
             showFavorite: form.showFavorite,
             cardTone: form.cardTone,
             cardRadius: form.cardRadius,
-            controlsMode: form.controlsMode,
             brandIcon: form.brandIcon,
             activeLibrary: form.activeLibrary,
             cardSolidColor: form.cardSolidColor,
             cardSolidOpacity: form.cardSolidOpacity,
             connectionCollapsed: collapsed,
+            speakerCollapsed,
           },
         }));
       }
@@ -323,7 +417,7 @@ export class WidgetConfig extends SunPanelPageElement {
     return html`
       <div class="library-form">
         <div class="library-form-head">
-          <img class="lib-icon" src=${preset.icon} alt="" />
+          <img class="lib-icon lib-${slot}" src=${preset.icon} alt="" />
           <span class="form-title">${this.t('CFG_LIBRARY_TITLE')} ${index} · ${preset.name}（默认端口 ${preset.defaultPort}）</span>
           <span class="library-tag ${active ? 'active' : ''}">
             ${active ? this.t('CFG_LIBRARY_ACTIVE') : this.t('CFG_LIBRARY_STANDBY')}
@@ -422,7 +516,11 @@ export class WidgetConfig extends SunPanelPageElement {
           title=${option.value === 'auto' ? this.t('CFG_ICON_AUTO_HINT') : option.label}
           @click=${() => this._update('brandIcon', option.value)}
         >
-          <img src=${option.value === 'auto' ? autoIcon : option.icon} alt="" />
+          <img
+            class="brand-ic ${option.value === 'auto' ? (SLOT_BRAND[this.form.activeLibrary] || 'zmusic') : option.value}"
+            src=${option.value === 'auto' ? autoIcon : option.icon}
+            alt=""
+          />
           <span>${option.value === 'auto' ? this.t('CFG_ICON_AUTO') : option.label}</span>
         </button>`,
   )}
@@ -496,11 +594,9 @@ export class WidgetConfig extends SunPanelPageElement {
     const solid = rgbaWithOpacity(this.form.cardSolidColor, this.form.cardSolidOpacity);
     const bg = tone === 'solid'
       ? `linear-gradient(${solid}, ${solid}), repeating-conic-gradient(#cbd5e1 0% 25%, #f8fafc 0% 50%)`
-      : tone === 'glass'
-        ? 'linear-gradient(150deg, rgba(15,20,32,0.5), rgba(15,20,32,0.3))'
-        : 'linear-gradient(150deg, rgba(15,20,32,0.72), rgba(15,20,32,0.52))';
+      : 'linear-gradient(160deg, rgba(38,52,82,0.9), rgba(54,38,82,0.92))';
     const bgSize = tone === 'solid' ? 'auto, 12px 12px' : 'auto';
-    const blur = tone === 'solid' ? 'none' : 'blur(14px) saturate(1.15)';
+    const blur = 'none';
     const iconKey = this.form.brandIcon === 'auto'
       ? (SLOT_BRAND[this.form.activeLibrary] || 'zmusic')
       : this.form.brandIcon;
@@ -515,7 +611,7 @@ export class WidgetConfig extends SunPanelPageElement {
           <span class="tp-title">正在播放的歌曲</span>
           <span class="tp-artist">歌手 · 专辑</span>
         </div>
-        <img class="tp-icon" src=${icon} alt="" />
+        <img class="tp-icon ${iconKey}" src=${icon} alt="" />
         <div class="tp-dots"><i></i><i></i><i></i></div>
       </div>
       <span class="tp-caption">${this.t('CFG_PREVIEW_CAPTION')}</span>
@@ -565,9 +661,87 @@ export class WidgetConfig extends SunPanelPageElement {
     </section>`;
   }
 
+  _updateSpeaker(field, value) {
+    this.form = normalizeConfig({
+      ...this.form,
+      speaker: { ...normalizeSpeaker(this.form.speaker), [field]: value },
+    });
+    this.requestUpdate();
+  }
+
+  async _loadSpeakerDevices() {
+    const cfg = normalizeSpeaker(this.form.speaker);
+    if (!/^https?:\/\//i.test(cfg.bridgeUrl) || !cfg.bridgeToken) {
+      this.speakerStatusMsg = '请先填写桥接服务地址与管理口令';
+      this.requestUpdate();
+      return;
+    }
+    this.speakerStatusMsg = '正在连接桥接服务…';
+    this.requestUpdate();
+    try {
+      const res = await speakerDevices(this.spCtx.api, cfg, true);
+      this.speakerDevices = res.devices;
+      this.speakerStatusMsg = res.devices.length
+        ? `已发现 ${res.devices.length} 台音箱${res.loggedIn ? '' : '（桥接服务尚未登录米家，请打开桥接服务页面扫码）'}`
+        : '未发现音箱，请先在桥接服务页面扫码登录米家并勾选设备';
+    } catch (err) {
+      this.speakerDevices = [];
+      this.speakerStatusMsg = err?.message || '连接桥接服务失败';
+    }
+    this.requestUpdate();
+  }
+
+  _speakerSection() {
+    const s = normalizeSpeaker(this.form.speaker);
+    if (!this.speakerExpanded) {
+      const summary = s.enabled && s.bridgeUrl ? `已启用 · ${s.bridgeUrl}` : '未启用';
+      return html`<section class="summary-section">
+        <div class="summary-row">
+          <span class="summary-icon">▸</span>
+          <span class="summary-title">小爱音箱投放（可选）</span>
+          <span class="summary-value">${summary}</span>
+          <button type="button" class="expand-btn" @click=${() => { this.speakerExpanded = true; this.requestUpdate(); }}>
+            ${this.t('CFG_BTN_EXPAND')}
+          </button>
+        </div>
+      </section>`;
+    }
+    return html`<section>
+      <div class="section-head">
+        <h2>小爱音箱投放（可选）</h2>
+        <button type="button" class="collapse-btn" @click=${() => { this.speakerExpanded = false; this.requestUpdate(); }}>
+          ${this.t('CFG_BTN_COLLAPSE')}
+        </button>
+      </div>
+      <div class="hint" style="margin:-4px 0 10px">
+        需在 NAS 上部署极音乐小爱音箱桥接服务。米家扫码登录与账号凭据只保存在桥接服务本地，微应用不接触小米账号，仅通过合规网络接口下发播放指令。
+      </div>
+      <div class="checks">
+        <label class="check">
+          <input type="checkbox" .checked=${s.enabled} @change=${(e) => this._updateSpeaker('enabled', e.target.checked)} />
+          启用投放到小爱音箱
+        </label>
+      </div>
+      <label class="sub-label">桥接服务地址（音箱可直连的局域网地址）</label>
+      <input type="text" placeholder="http://192.168.x.x:8099" .value=${s.bridgeUrl}
+        @input=${(e) => this._updateSpeaker('bridgeUrl', e.target.value)} />
+      <label class="sub-label">桥接服务管理口令</label>
+      <input type="password" placeholder="服务启动日志中打印的管理口令" .value=${s.bridgeToken}
+        @input=${(e) => this._updateSpeaker('bridgeToken', e.target.value)} />
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+        <button type="button" @click=${() => this._loadSpeakerDevices()}>获取音箱设备</button>
+        <select .value=${s.deviceId} @change=${(e) => this._updateSpeaker('deviceId', e.target.value)}
+          style="flex:1;padding:7px;border:1px solid #c6ccd8;border-radius:6px">
+          <option value="">使用桥接服务默认设备</option>
+          ${this.speakerDevices.map((d) => html`<option value=${d.id}>${d.name}（${d.hardware}）</option>`)}
+        </select>
+      </div>
+      ${this.speakerStatusMsg ? html`<div class="hint" style="margin:6px 0 0">${this.speakerStatusMsg}</div>` : nothing}
+    </section>`;
+  }
+
   render() {
     const dark = this.spCtx?.darkMode ? 'dark' : '';
-    const f = this.form;
     return html`
       <div class="page ${dark}">
         <style>
@@ -682,6 +856,50 @@ export class WidgetConfig extends SunPanelPageElement {
             font-size: 12px; cursor: pointer; text-align: center;
           }
           .style-option.active { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, 0.08); font-weight: 600; }
+          /* 播放控件：媒体库切换 + 标题与控件同行 */
+          .ctrl-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 8px 10px 9px; }
+          .ctrl-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+          .ctrl-tab {
+            flex: 1; min-width: 0; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px;
+            background: var(--input); color: var(--fg); font-size: 11px; line-height: 1.2;
+            cursor: pointer; white-space: nowrap; text-align: center; font-family: inherit;
+          }
+          .ctrl-tab.active { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, 0.08); font-weight: 600; }
+          .ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; }
+          .ctrl-row + .ctrl-row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+          .ctrl-name { flex: none; font-size: 12px; color: var(--fg); white-space: nowrap; }
+          .ctrl-value { flex: 1; min-width: 0; display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 6px; }
+          /* 歌词显示开关 */
+          .switch-row { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; font-size: 12px; user-select: none; }
+          .switch-row input { position: absolute; opacity: 0; width: 0; height: 0; }
+          .switch-track {
+            position: relative; width: 38px; height: 22px; border-radius: 999px;
+            background: rgba(128, 128, 128, 0.35); transition: background 0.18s ease; flex: none;
+          }
+          .switch-thumb {
+            position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%;
+            background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.18s ease;
+          }
+          .switch-row input:checked + .switch-track { background: #2563eb; }
+          .switch-row input:checked + .switch-track .switch-thumb { transform: translateX(16px); }
+          .switch-text { font-size: 12px; color: var(--fg); }
+          /* 有声书快退/快进秒数：快捷选项（15/30/45/60 秒）+ 自定义数字输入（15–90 秒任意整数），空间不足自动换行 */
+          .skip-presets { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px; }
+          .skip-chip {
+            border: 1px solid var(--line); border-radius: 6px; background: var(--input);
+            color: var(--fg); padding: 4px 8px; font-size: 11px; line-height: 1.25;
+            cursor: pointer; font-family: inherit; white-space: nowrap; font-variant-numeric: tabular-nums;
+          }
+          .skip-chip.active { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, 0.08); font-weight: 600; }
+          .skip-custom { display: inline-flex; align-items: center; gap: 4px; }
+          .skip-custom-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+          .skip-num {
+            width: 48px; flex: none; padding: 4px 4px; border: 1px solid var(--line);
+            border-radius: 6px; background: var(--input); color: var(--fg); font-size: 11px;
+            text-align: center; outline: none; font-family: inherit; font-variant-numeric: tabular-nums;
+          }
+          .skip-num:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+          .skip-unit { flex: none; font-size: 11px; color: var(--muted); }
           /* 卡片图标选项：直接展示图标样式 */
           .brand-options { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
           .brand-option {
@@ -760,11 +978,19 @@ export class WidgetConfig extends SunPanelPageElement {
             box-shadow: inset 0 1px 3px rgba(30,10,60,0.18);
           }
           .tp-disc-center img { width: 100%; height: 100%; object-fit: contain; display: block; }
-          .tp-disc-center.lib-lib1 img { object-fit: cover; transform: scale(1.36); }
+          .tp-disc-center.lib-lib1 img { object-fit: contain; transform: scale(1.3333); clip-path: circle(37.5% at 50% 50%); }
           .tp-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
           .tp-title { font-size: 12px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
           .tp-artist { font-size: 10px; color: rgba(255,255,255,0.7); white-space: nowrap; }
           .tp-icon { position: absolute; right: 6px; top: 5px; width: 17px; height: 17px; object-fit: contain; }
+          .tp-icon.zmusic,
+          .brand-option img.zmusic,
+          .lib-icon.lib-lib1 {
+            object-fit: contain;
+            transform: scale(1.3333);
+            clip-path: circle(37.5% at 50% 50%);
+            border-radius: 0;
+          }
           .tp-dots { position: absolute; left: 62px; bottom: 6px; display: flex; gap: 5px; }
           .tp-dots i { width: 7px; height: 7px; border-radius: 50%; background: rgba(255,255,255,0.42); }
           .tp-caption { font-size: 10px; color: var(--muted); line-height: 1.5; }
@@ -799,6 +1025,7 @@ export class WidgetConfig extends SunPanelPageElement {
 
         <div class="scroll">
           ${this._connectionSection()}
+          ${this._speakerSection()}
 
           <section>
             <h2>${this.t('CFG_SECTION_WIDGET')}</h2>
@@ -813,8 +1040,7 @@ export class WidgetConfig extends SunPanelPageElement {
   ])}
             <span class="sub-label">${this.t('CFG_LABEL_CARD_TONE')}</span>
             ${this._choiceGroup('cardTone', [
-    { value: 'system', label: 'CFG_TONE_SYSTEM' },
-    { value: 'glass', label: 'CFG_TONE_GLASS' },
+    { value: 'cover', label: 'CFG_TONE_COVER' },
     { value: 'solid', label: 'CFG_TONE_SOLID' },
   ])}
             ${this._colorSwatches()}
@@ -825,18 +1051,8 @@ export class WidgetConfig extends SunPanelPageElement {
     { value: 'medium', label: 'CFG_RADIUS_MEDIUM' },
     { value: 'large', label: 'CFG_RADIUS_LARGE' },
   ])}
-            <span class="sub-label">${this.t('CFG_LABEL_CONTROLS_MODE')}</span>
-            ${this._choiceGroup('controlsMode', [
-    { value: 'hover', label: 'CFG_CONTROLS_HOVER' },
-    { value: 'always', label: 'CFG_CONTROLS_ALWAYS' },
-  ])}
-            <div class="checks">
-              <label class="check"><input type="checkbox" .checked=${f.showCover} @change=${(e) => this._update('showCover', e.target.checked)} />${this.t('CFG_LABEL_SHOW_COVER')}</label>
-              <label class="check"><input type="checkbox" .checked=${f.showLyrics} @change=${(e) => this._update('showLyrics', e.target.checked)} />${this.t('CFG_LABEL_SHOW_LYRICS')}</label>
-              <label class="check"><input type="checkbox" .checked=${f.showControls} @change=${(e) => this._update('showControls', e.target.checked)} />${this.t('CFG_LABEL_SHOW_CONTROLS')}</label>
-              <label class="check"><input type="checkbox" .checked=${f.showFavorite} @change=${(e) => this._update('showFavorite', e.target.checked)} />${this.t('CFG_LABEL_SHOW_FAVORITE')}</label>
-            </div>
-            <div class="hint">${this.t('CFG_HINT_SHOW_LYRICS')}</div>
+            <div class="hint">${this.t('CFG_HINT_CARD_DISPLAY_ALWAYS')}</div>
+            ${this._cardLibraryOptions()}
           </section>
         </div>
 

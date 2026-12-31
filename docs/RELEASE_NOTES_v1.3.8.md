@@ -7,7 +7,7 @@
 - 开发者：`lgcscu`
 - 安装包：`packages/lgcscu-zmusic-1.3.8.zip`
 - 开源仓库：<https://github.com/lgcscu/sunpanel-zmusic>
-- 反馈方式：`https://github.com/lgcscu/sunpanel-zmusic/issues`
+- 反馈方式：GitHub Issues <https://github.com/lgcscu/sunpanel-zmusic/issues>
 - 分类：影音 · 免费 · 不含内购
 - **定位：音乐 + 有声书，不只是音乐**
 
@@ -72,7 +72,7 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music + native Audiobookshelf AP
 | 收费方式 | 免费 |
 | 三方内购 | 不含 |
 | 开源仓库地址 | <https://github.com/lgcscu/sunpanel-zmusic> |
-| 反馈方式 | `https://github.com/lgcscu/sunpanel-zmusic/issues` |
+| 反馈方式 | GitHub Issues：<https://github.com/lgcscu/sunpanel-zmusic/issues> |
 | 应用图标 | `public/icon.png` |
 | 中文简介 | 见第一节「应用简介」 |
 | 英文简介 | 见第二节「Full description」 |

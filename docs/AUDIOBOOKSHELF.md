@@ -1,10 +1,10 @@
 # Audiobookshelf 官方 API 接入说明
 
-> 更新：2026-12-22 · 对应版本：v1.3.6
+> 更新：2026-12-31 · 对应版本：v2.0.0（接入说明自 v1.3.5 起）
 > 结论：**已实现官方 API 直连**。媒体库 3 选择 Audiobookshelf 后填「内网服务地址 + 外网 https 播放地址（可选）+ API 密钥」即可，不需要第三方 Subsonic 兼容网关。
-> 本机实测：NAS 端口 **13333**（官方默认 13378），用户提供的 API Token 有效，`/api/me` 返回 `lgcscu`（root），媒体库 `audiobooks`（book）与 `podcasts`（podcast）。
+> 实测环境：Audiobookshelf 官方 API 默认端口 **13378**（容器自定义端口时以实际为准），使用用户 API Token 调用 `/api/me` 返回当前用户与权限，媒体库包含书籍库与播客库。
 
-## 一、连通性实测（真机 HTTP，非测试页 mock）
+## 一、连通性实测（真实 HTTP 请求，非 mock）
 
 | 请求 | 结果 |
 | --- | --- |

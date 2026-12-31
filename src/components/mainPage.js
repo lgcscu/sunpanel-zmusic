@@ -33,13 +33,12 @@ import { BRAND_ICONS, SLOT_BRAND } from '../lib/brand-icons.js';
 import {
   modeButtonInner,
   MODE_LABEL_KEY,
-  MODE_ORDER,
   ICON_PLAY,
   ICON_PAUSE,
   ICON_PREV,
   ICON_NEXT,
-  ICON_REPLAY,
   ICON_TIMER,
+  ICON_SPEAKER,
   ICON_RANDOM_LISTEN,
 } from '../lib/playback-ui.js';
 
@@ -96,7 +95,6 @@ export class MainPage extends SunPanelPageElement {
     tabFilter: { type: String, attribute: false },
     loading: { type: Boolean, attribute: false },
     error: { type: String, attribute: false },
-    modeMenuOpen: { type: Boolean, attribute: false },
     timerMenuOpen: { type: Boolean, attribute: false },
     timerCustomMinutes: { type: String, attribute: false },
     timerClockValue: { type: String, attribute: false },
@@ -125,7 +123,6 @@ export class MainPage extends SunPanelPageElement {
     this.tabFilter = '';
     this.loading = false;
     this.error = '';
-    this.modeMenuOpen = false;
     this.timerMenuOpen = false;
     this.timerCustomMinutes = '';
     this.timerClockValue = '';
@@ -152,7 +149,11 @@ export class MainPage extends SunPanelPageElement {
   }
 
   _t(key) {
-    return this.t(this._isAbs && ABS_TEXT_MAP[key] ? ABS_TEXT_MAP[key] : key);
+    const text = this.t(this._isAbs && ABS_TEXT_MAP[key] ? ABS_TEXT_MAP[key] : key);
+    if (this._isAbs && text.includes('{n}')) {
+      return text.replace('{n}', String(player.getAbsSkipSeconds()));
+    }
+    return text;
   }
 
   _timerUnit() {
@@ -1871,7 +1872,6 @@ export class MainPage extends SunPanelPageElement {
 
   _toggleTimerMenu() {
     this.timerMenuOpen = !this.timerMenuOpen;
-    this.modeMenuOpen = false;
     this.timerError = '';
   }
 
@@ -1992,11 +1992,16 @@ export class MainPage extends SunPanelPageElement {
     `;
   }
 
+  async _toggleSpeaker() {
+    if (player.getSpeakerState().mode) await player.disableSpeakerOutput();
+    else await player.enableSpeakerOutput();
+  }
+
   _playerBar() {
     const song = this.playback.index >= 0 ? this.playback.queue[this.playback.index] : null;
     const cover = player.currentCoverCandidates(120);
     const duration = this.playback.duration || (song ? song.duration : 0) || 0;
-    const mode = this.playback.mode || 'sequence';
+    const mode = this.playback.mode || 'loop';
     const abs = this._isAbs;
     return html`
       <div class="player-bar">
@@ -2019,35 +2024,15 @@ export class MainPage extends SunPanelPageElement {
             </button>`}
             ${abs
     ? nothing
-    : html`<div class="mode-wrap">
-              <button
-                class="round"
-                title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_SEQUENCE')}
-                @click=${() => {
-    this.modeMenuOpen = !this.modeMenuOpen;
-  }}
-              >
-                ${modeButtonInner(mode)}
-              </button>
-              ${this.modeMenuOpen
-    ? html`<div class="mode-menu" role="menu">
-                    ${MODE_ORDER.map(
-    (item) => html`<button
-                        class="mode-item ${item === mode ? 'active' : ''}"
-                        role="menuitem"
-                        @click=${() => {
-    player.setMode(item);
-    this.modeMenuOpen = false;
-  }}
-                      >
-                        ${this.t(MODE_LABEL_KEY[item])}
-                      </button>`,
-  )}
-                  </div>`
-    : nothing}
-            </div>`}
+    : html`<button
+              class="round mode-btn"
+              title=${this.t(MODE_LABEL_KEY[mode] || 'MODE_LOOP')}
+              @click=${() => player.cycleMode()}
+            >
+              ${modeButtonInner(mode)}
+            </button>`}
             <button class="round" title=${this._t('WIDGET_PREV')} @click=${() => {
-  if (abs) player.skipSeconds(-15);
+  if (abs) player.skipSeconds(-player.getAbsSkipSeconds());
   else player.goTo(-1);
 }}>
               ${ICON_PREV}
@@ -2060,13 +2045,10 @@ export class MainPage extends SunPanelPageElement {
               ${this.playback.playing ? ICON_PAUSE : ICON_PLAY}
             </button>
             <button class="round" title=${this._t('WIDGET_NEXT')} @click=${() => {
-  if (abs) player.skipSeconds(15);
+  if (abs) player.skipSeconds(player.getAbsSkipSeconds());
   else player.goTo(1);
 }}>
               ${ICON_NEXT}
-            </button>
-            <button class="round" title=${this.t('WIDGET_REPLAY')} @click=${() => player.restart()}>
-              ${ICON_REPLAY}
             </button>
             <div class="timer-wrap">
               <button
@@ -2083,6 +2065,15 @@ export class MainPage extends SunPanelPageElement {
     : nothing}
               ${this.timerMenuOpen ? this._timerMenu() : nothing}
             </div>
+            ${this.playback.config?.speaker?.enabled
+    ? html`<button
+                class="round speaker ${this.playback.speakerMode ? 'active' : ''}"
+                title=${this.playback.speakerMode ? '切回本机播放' : '投放到小爱音箱'}
+                @click=${() => this._toggleSpeaker()}
+              >
+                ${ICON_SPEAKER}
+              </button>`
+    : nothing}
           </div>
           <div class="player-progress">
             <span>${formatDuration(this.playback.currentTime)}</span>
@@ -3044,13 +3035,9 @@ export class MainPage extends SunPanelPageElement {
           .round:hover {
             background: rgba(127, 127, 127, 0.14);
           }
-          .round .clef-glyph {
-            font-family: 'Segoe UI Symbol', 'Noto Music', 'Apple Symbols', 'Arial Unicode MS', serif;
-            font-size: 19px;
-            font-weight: 400;
-            line-height: 1;
-            font-variant-emoji: text;
-            transform: translateY(-1px);
+          .round.lucky svg {
+            width: 16px;
+            height: 16px;
           }
           .round.primary {
             background: #2563eb;
@@ -3061,55 +3048,17 @@ export class MainPage extends SunPanelPageElement {
           .round.primary:hover {
             background: #1d4ed8;
           }
-          .mode-wrap {
-            position: relative;
-            display: flex;
-          }
-          .mode-menu {
-            position: absolute;
-            bottom: 36px;
-            left: 50%;
-            transform: translateX(-50%);
-            background: var(--panel);
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            padding: 4px;
-            display: flex;
-            flex-direction: column;
-            min-width: 108px;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-            z-index: 20;
-            -webkit-backdrop-filter: blur(14px);
-            backdrop-filter: blur(14px);
-          }
-          .mode-item {
-            border: none;
-            background: transparent;
-            color: var(--fg);
-            font-size: 12px;
-            padding: 6px 10px;
-            border-radius: 5px;
-            text-align: left;
-            cursor: pointer;
-            white-space: nowrap;
-          }
-          .mode-item:hover {
-            background: rgba(127, 127, 127, 0.14);
-          }
-          .mode-item.active {
-            color: #2563eb;
-            font-weight: 600;
-          }
-          .page.dark .mode-item.active {
-            color: #93c5fd;
-          }
           .mode-badge {
             position: absolute;
-            right: 4px;
-            bottom: 3px;
+            left: 50%;
+            top: 50%;
+            right: auto;
+            bottom: auto;
+            transform: translate(-50%, -52%);
             font-size: 8px;
-            font-weight: 700;
+            font-weight: 800;
             line-height: 1;
+            text-shadow: none;
           }
           .timer-wrap {
             position: relative;
@@ -3117,11 +3066,13 @@ export class MainPage extends SunPanelPageElement {
             align-items: center;
             gap: 4px;
           }
-          .round.timer.active {
+          .round.timer.active,
+          .round.speaker.active {
             color: #2563eb;
             background: rgba(37, 99, 235, 0.12);
           }
-          .page.dark .round.timer.active {
+          .page.dark .round.timer.active,
+          .page.dark .round.speaker.active {
             color: #93c5fd;
             background: rgba(147, 197, 253, 0.16);
           }

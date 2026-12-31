@@ -35,7 +35,7 @@ export const LIBRARY_PRESETS = {
   },
   lib3: {
     name: 'Audiobookshelf', icon: BRAND_ICONS.audiobookshelf, hintKey: 'CFG_HINT_LIB3',
-    defaultPort: 13333, placeholder: 'http://192.168.1.10:13333', apiHintKey: 'CFG_HINT_API_BASE_LIB3',
+    defaultPort: 13378, placeholder: 'http://192.168.1.10:13378', apiHintKey: 'CFG_HINT_API_BASE_LIB3',
   },
 };
 

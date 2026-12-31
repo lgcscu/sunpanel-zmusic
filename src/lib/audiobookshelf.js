@@ -89,15 +89,23 @@ function escapeXml(value) {
   })[char]);
 }
 
-/** 后端透传返回值可能是字符串或 { data } 包装，统一解析成对象 */
-function parsePayload(payload) {
+/** 后端透传返回值可能是字符串或 { data } 包装，统一解析成对象；DELETE 允许空响应 */
+function parsePayload(payload, allowEmpty = false) {
   let body = payload;
   if (body && typeof body === 'object' && body.data !== undefined) body = body.data;
+  if (body === undefined || body === null) return null;
   if (typeof body === 'string') {
+    const text = body.trim();
+    if (!text) {
+      if (allowEmpty) return null;
+      throw new Error('Audiobookshelf 返回了空内容');
+    }
     try {
-      body = JSON.parse(body);
+      body = JSON.parse(text);
     } catch {
-      throw new Error(`Audiobookshelf 返回了非 JSON 内容：${body.slice(0, 80)}`);
+      // DELETE 请求不关心响应体：ABS 在不同版本会返回空串 / 纯文本 / HTML，直接按成功处理
+      if (allowEmpty) return null;
+      throw new Error(`Audiobookshelf 返回了非 JSON 内容：${text.slice(0, 80)}`);
     }
   }
   return body;
@@ -130,7 +138,7 @@ export async function absCall(api, config, path, options = {}) {
     }
     throw new Error(`Audiobookshelf 请求失败：${message}`);
   }
-  return parsePayload(payload);
+  return parsePayload(payload, method === 'DELETE');
 }
 
 /* ------------------------------ 业务接口 ------------------------------ */
@@ -299,9 +307,15 @@ export async function absCreateBookmark(api, config, itemId, time, title) {
 }
 
 export async function absDeleteBookmark(api, config, itemId, time) {
-  return absCall(api, config, `/api/me/item/${encodeURIComponent(itemId)}/bookmark/${Math.round(time)}`, {
-    method: 'DELETE',
-  });
+  try {
+    return await absCall(api, config, `/api/me/item/${encodeURIComponent(itemId)}/bookmark/${Math.round(time)}`, {
+      method: 'DELETE',
+    });
+  } catch (error) {
+    // 书签已不存在（重复取消 / 服务端已清理）视为取消成功
+    if (/404|not\s*found|不存在/i.test(error?.message || '')) return null;
+    throw error;
+  }
 }
 
 /* ------------------------------ 数据映射 ------------------------------ */

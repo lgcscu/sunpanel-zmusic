@@ -3,10 +3,10 @@
 - 应用名称：极音乐（ZMusic）
 - 应用标识（microAppId）：`lgcscu-zmusic`
 - 版本号：`1.3.1`
-- 开发者：`lgcscu`（静止之风）
+- 开发者：`lgcscu`
 - 安装包：`packages/lgcscu-zmusic-1.3.1.zip`
 - 开源仓库：<https://github.com/lgcscu/sunpanel-zmusic>
-- 反馈方式：`https://github.com/lgcscu/sunpanel-zmusic/issues`
+- 反馈方式：GitHub Issues <https://github.com/lgcscu/sunpanel-zmusic/issues>
 - 分类：影音 · 免费 · 不含内购
 
 ---

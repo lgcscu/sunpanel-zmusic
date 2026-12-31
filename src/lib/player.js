@@ -39,6 +39,16 @@ import {
 } from './audiobookshelf.js';
 import { parseStructuredLyrics, parseLegacyLyrics, normalizeLyricsLines } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
+import {
+  hasSpeakerBridge,
+  normalizeSpeaker,
+  songToSpeakerPayload,
+  speakerControl,
+  speakerDevices,
+  speakerPlaySong,
+  speakerSelectDevices,
+  speakerStatus,
+} from './speaker.js';
 
 const CACHE_KEY = 'zmusic-player-state';
 const RECENT_KEY = 'zmusic-recent-by-slot';
@@ -54,7 +64,8 @@ const initialState = {
   duration: 0,
   volume: 0.8,
   fadeInOut: true,
-  mode: 'sequence',
+  /** 仅保留三种播放模式：loop 顺序循环 / shuffle 随机播放 / single 单曲循环 */
+  mode: 'loop',
   error: '',
   config: null,
   ready: false,
@@ -69,6 +80,11 @@ const initialState = {
   configRevision: 0,
   /** 当前生效配置所属的卡片 ID；卡片据此过滤其他卡片的广播 */
   configWidgetId: '',
+  /** 是否把当前播放输出投放到 NAS 桥接服务管理的小爱音箱 */
+  speakerMode: false,
+  speakerDevices: [],
+  speakerDeviceId: '',
+  speakerStatus: '',
 };
 
 function emptyTimer() {
@@ -122,6 +138,16 @@ let initPromise = null;
 let lastEmitTime = -1;
 let lyricOffset = 0;
 const listeners = new Set();
+
+/* 小爱音箱投放守望：用平台定时器轮询桥接服务状态，驱动进度与自动切歌 */
+let speakerWatchTimer = null;
+let speakerTickTimer = null;
+let speakerFailCount = 0;
+let speakerWasPlaying = false;
+let speakerPlayPending = false;
+/** 最近一次音箱状态同步：位置锚点（秒）与同步时刻，用于两次轮询之间按本地时钟平滑推算进度 */
+let speakerSyncPos = 0;
+let speakerSyncAt = 0;
 
 /* 歌词缓存与能力探测 */
 const lyricsCache = new Map();
@@ -239,7 +265,7 @@ function resumeFromBackground() {
     autoResumeTimer = null;
   }
   autoResumePending = false;
-  if (!element || !state.playing || !currentSong()) return;
+  if (state.speakerMode || !element || !state.playing || !currentSong()) return;
   pauseIntent = false;
   if (!element.getAttribute('src')) {
     playCurrent();
@@ -390,11 +416,12 @@ function emit() {
 
 function normalizeMode(saved) {
   if (saved && MODES.includes(saved.mode)) return saved.mode;
-  if (!saved) return 'sequence';
+  if (!saved) return 'loop';
+  // 旧版的顺序播放（播完即停）统一迁移为顺序循环
+  if (saved.mode === 'sequence') return 'loop';
   if (saved.repeat === 'one') return 'single';
   if (saved.shuffle) return 'shuffle';
-  if (saved.repeat === 'all') return 'loop';
-  return 'sequence';
+  return 'loop';
 }
 
 function persist() {
@@ -876,9 +903,13 @@ function chapterStartOf(song = currentSong()) {
 function currentBookTime(song = currentSong()) {
   const abs = song?.abs;
   if (!abs) return 0;
-  const hasAudio = Boolean(audio && Number.isFinite(audio.currentTime) && audio.readyState >= 1);
+  const hasAudio = !state.speakerMode && Boolean(audio && Number.isFinite(audio.currentTime) && audio.readyState >= 1);
   const offset = hasAudio ? audio.currentTime : state.currentTime;
-  if (isSharedAbsStream(song)) return Number(offset) || 0;
+  if (isSharedAbsStream(song)) {
+    // 单文件模式下 <audio>.currentTime 是整本书绝对秒数；音箱守望的 state.currentTime 是章内秒数
+    if (state.speakerMode) return (Number(abs.startOffset) || 0) + (Number(offset) || 0);
+    return Number(offset) || 0;
+  }
   return (Number(abs.startOffset) || 0) + (Number(offset) || 0);
 }
 
@@ -886,6 +917,246 @@ function currentBookTime(song = currentSong()) {
 function resolveStreamUrl(song) {
   if (isAbs()) return absSongStreamUrl(state.config, song);
   return getStreamUrl(state.config, song.id);
+}
+
+/* ------------------------------------------------------------------ */
+/* 小爱音箱投放（经 NAS 桥接服务；微应用仅调用合规 HTTP 透传接口）         */
+/* ------------------------------------------------------------------ */
+
+function speakerConfig() {
+  return normalizeSpeaker(state.config?.speaker);
+}
+
+function stopSpeakerWatch() {
+  if (speakerWatchTimer != null) {
+    api?.timer?.clearInterval?.(speakerWatchTimer);
+    speakerWatchTimer = null;
+  }
+  if (speakerTickTimer != null) {
+    api?.timer?.clearInterval?.(speakerTickTimer);
+    speakerTickTimer = null;
+  }
+  speakerFailCount = 0;
+}
+
+function normalizeSpeakerPosition(value) {
+  const n = Number(value) || 0;
+  return n > 10000 ? n / 1000 : n;
+}
+
+/** 音箱模式下的实时播放位置：末次状态同步位置 + 播放中经过的本地时间，避免 3 秒轮询间歌词静止 */
+function speakerPositionNow() {
+  const base = Math.max(0, Number(speakerSyncPos) || 0);
+  const elapsed = state.playing && speakerSyncAt ? Math.max(0, (Date.now() - speakerSyncAt) / 1000) : 0;
+  const pos = base + elapsed;
+  const duration = Number(state.duration) || 0;
+  return duration > 0 ? Math.min(pos, duration) : pos;
+}
+
+function startSpeakerWatch() {
+  stopSpeakerWatch();
+  if (!api?.timer?.setInterval || !state.speakerMode) return;
+  speakerWatchTimer = api.timer.setInterval(async () => {
+    if (!state.speakerMode || !api || !hasSpeakerBridge(speakerConfig())) {
+      stopSpeakerWatch();
+      return;
+    }
+    try {
+      const info = await speakerStatus(api, speakerConfig(), state.speakerDeviceId);
+      speakerFailCount = 0;
+      const pos = normalizeSpeakerPosition(info.position);
+      const dur = normalizeSpeakerPosition(info.duration);
+      const status = Number(info.status);
+      state.duration = dur || Number(currentSong()?.duration) || 0;
+      state.currentTime = Math.max(0, pos);
+      state.playing = status === 1;
+      state.speakerStatus = status === 1 ? 'playing' : status === 2 ? 'paused' : 'stopped';
+      speakerSyncPos = state.currentTime;
+      speakerSyncAt = Date.now();
+      if (info.volume >= 0) state.volume = Math.max(0, Math.min(1, info.volume / 100));
+      if (state.error && status === 1) state.error = '';
+      if (isAbs()) reportAbsProgress();
+      emit();
+      if (speakerWasPlaying && status === 0 && state.duration > 0 && pos >= state.duration * 0.85) {
+        speakerWasPlaying = false;
+        goTo(1, true);
+      } else if (status === 1) {
+        speakerWasPlaying = true;
+      }
+    } catch (err) {
+      speakerFailCount += 1;
+      if (speakerFailCount >= 6) {
+        stopSpeakerWatch();
+        state.speakerStatus = 'error';
+        state.error = `音箱状态查询失败：${err?.message || '请检查桥接服务'}`;
+        emit();
+      }
+    }
+  }, 3000);
+  // 桥接状态每 3 秒才轮询一次：本地每秒按锚点推进 state.currentTime 并广播，
+  // 让歌词当前行、进度条和逐字填色在两次轮询之间也能连续前进
+  if (api?.timer?.setInterval) {
+    speakerTickTimer = api.timer.setInterval(() => {
+      if (!state.speakerMode || !state.playing) return;
+      state.currentTime = speakerPositionNow();
+      emit();
+    }, 1000);
+  }
+}
+
+function clearLocalAudioSource() {
+  pauseAudio();
+  try {
+    if (audio) {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+  } catch {
+    // 清理失败不影响投播
+  }
+}
+
+async function playOnSpeaker(song, deviceId = '') {
+  if (!song || speakerPlayPending) return;
+  if (!api || !hasSpeakerBridge(speakerConfig())) {
+    state.error = '请先在小爱音箱设置中填写桥接服务地址与管理口令';
+    emit();
+    return;
+  }
+  const payload = songToSpeakerPayload(song, state.config);
+  if (!payload?.url) {
+    state.error = '当前曲目没有可用的音频地址，无法投放到音箱';
+    emit();
+    return;
+  }
+  speakerPlayPending = true;
+  clearLocalAudioSource();
+  state.speakerStatus = 'connecting';
+  emit();
+  try {
+    const res = await speakerPlaySong(api, speakerConfig(), payload, deviceId || speakerConfig().deviceId);
+    if (!res?.ok) throw new Error(res?.error || '音箱未受理播放指令');
+    const first = Array.isArray(res.results) ? res.results.find((r) => r.ok) : null;
+    state.speakerMode = true;
+    state.speakerDeviceId = first?.deviceId || deviceId || speakerConfig().deviceId;
+    state.speakerStatus = 'playing';
+    state.playing = true;
+    state.currentTime = 0;
+    state.duration = Number(song.duration) || 0;
+    state.error = '';
+    speakerWasPlaying = true;
+    speakerSyncPos = 0;
+    speakerSyncAt = Date.now();
+    emit();
+    startSpeakerWatch();
+    if (isAbs()) reportAbsProgress();
+  } catch (err) {
+    state.speakerMode = false;
+    state.speakerStatus = 'error';
+    const msg = String(err?.message || '投放到音箱失败');
+    state.error = msg.includes('登录') ? '音箱桥接服务登录态失效，请在桥接服务页面重新扫码' : msg;
+    emit();
+    if (currentSong()?.id === song.id) playCurrentLocal();
+  } finally {
+    speakerPlayPending = false;
+  }
+}
+
+export async function refreshSpeakerDevices(refresh = true) {
+  if (!api || !hasSpeakerBridge(speakerConfig())) {
+    state.speakerDevices = [];
+    emit();
+    return [];
+  }
+  try {
+    const res = await speakerDevices(api, speakerConfig(), refresh);
+    state.speakerDevices = res.devices;
+    emit();
+    return res.devices;
+  } catch (err) {
+    state.error = err?.message || '读取音箱设备失败';
+    emit();
+    return [];
+  }
+}
+
+export async function enableSpeakerOutput() {
+  const song = currentSong();
+  if (!song) {
+    state.error = '请先选择一首歌曲再投放到音箱';
+    emit();
+    return false;
+  }
+  if (!api || !hasSpeakerBridge(speakerConfig())) {
+    state.error = '请先在设置页填写桥接服务地址与管理口令';
+    emit();
+    return false;
+  }
+  try {
+    const res = await speakerDevices(api, speakerConfig(), true);
+    state.speakerDevices = res.devices;
+    emit();
+    if (!res.devices.length) {
+      state.error = '桥接服务尚未发现音箱，请先在桥接服务页面扫码登录米家并勾选设备';
+      emit();
+      return false;
+    }
+  } catch (err) {
+    state.error = err?.message || '连接音箱桥接服务失败';
+    emit();
+    return false;
+  }
+  await playOnSpeaker(song);
+  return state.speakerMode;
+}
+
+export async function disableSpeakerOutput() {
+  stopSpeakerWatch();
+  speakerWasPlaying = false;
+  const cfg = speakerConfig();
+  if (api && hasSpeakerBridge(cfg)) {
+    try {
+      await speakerControl(api, cfg, 'stop', { deviceId: state.speakerDeviceId });
+    } catch {
+      // 停止失败不阻塞切回本机
+    }
+  }
+  state.speakerMode = false;
+  state.speakerStatus = '';
+  state.speakerDeviceId = '';
+  state.playing = false;
+  emit();
+  if (currentSong()) playCurrentLocal();
+}
+
+export async function selectSpeakerDevice(deviceId) {
+  const id = String(deviceId || '');
+  if (!id) return false;
+  const cfg = { ...speakerConfig(), deviceId: id };
+  if (api && /^https?:\/\//i.test(cfg.bridgeUrl) && cfg.bridgeToken) {
+    try {
+      await speakerSelectDevices(api, cfg, [id]);
+    } catch (err) {
+      state.error = err?.message || '切换音箱设备失败';
+      emit();
+      return false;
+    }
+  }
+  if (state.config) state.config.speaker = cfg;
+  state.speakerDeviceId = id;
+  emit();
+  if (state.speakerMode && currentSong()) await playOnSpeaker(currentSong(), id);
+  return true;
+}
+
+export function getSpeakerState() {
+  return {
+    mode: state.speakerMode,
+    devices: state.speakerDevices,
+    deviceId: state.speakerDeviceId,
+    status: state.speakerStatus,
+    configured: hasSpeakerBridge(speakerConfig()),
+  };
 }
 
 /** 定时上报播放进度到 ABS（每 15 秒一次），失败退避重试，保证跨设备收听进度一致 */
@@ -1059,6 +1330,7 @@ function ensureAudio() {
     goTo(1, true);
   });
   audio.addEventListener('error', () => {
+    if (state.speakerMode) return;
     const code = audio.error?.code;
     const song = currentSong();
     // MEDIA_ERR_SRC_NOT_SUPPORTED：浏览器无法解码（如 WMA/ASF）或流地址为空，重连不会解决
@@ -1287,7 +1559,12 @@ export async function refreshConfig(savedConfig = null, widgetId = '') {
     queuePersistRecent(oldSlot, previousSnapshot);
   }
 
-  // 5) 重置播放状态
+  // 5) 重置播放状态（切换媒体库时停止音箱投放，避免旧源继续占着音箱）
+  stopSpeakerWatch();
+  speakerWasPlaying = false;
+  state.speakerMode = false;
+  state.speakerStatus = '';
+  state.speakerDeviceId = '';
   state.playing = false;
   state.currentTime = 0;
   state.duration = 0;
@@ -1452,8 +1729,9 @@ export async function fetchAbsContinueView(config = null) {
   };
 }
 
-/** 实时播放时钟：直接读取 audio.currentTime，与 UI 的 0.25s 节流 emit 解耦 */
+/** 实时播放时钟：本机直接读取 audio.currentTime，与 UI 的 0.25s 节流 emit 解耦；音箱模式用桥接状态推算 */
 export function getCurrentTime() {
+  if (state.speakerMode) return speakerPositionNow();
   return audio && Number.isFinite(audio.currentTime) ? audio.currentTime : (state.currentTime || 0);
 }
 
@@ -1663,6 +1941,17 @@ export function playTrackAt(index) {
 export function playCurrent() {
   const song = currentSong();
   if (!song) return;
+  if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    playOnSpeaker(song);
+    return;
+  }
+  playCurrentLocal();
+}
+
+/** 本机 <audio> 播放（唯一音频出口；音箱输出走 playOnSpeaker，二者互斥） */
+export function playCurrentLocal() {
+  const song = currentSong();
+  if (!song) return;
   if (!state.config || !state.config.apiBase) {
     state.error = '尚未配置媒体库连接信息';
     emit();
@@ -1744,6 +2033,25 @@ export function togglePlay() {
     if (state.queue.length > 0) playCurrent();
     return;
   }
+  if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    if (state.playing) {
+      speakerControl(api, speakerConfig(), 'pause', { deviceId: state.speakerDeviceId })
+        .then(() => {
+          state.currentTime = speakerPositionNow();
+          speakerSyncPos = state.currentTime;
+          state.playing = false;
+          state.speakerStatus = 'paused';
+          emit();
+        })
+        .catch((err) => {
+          state.error = err?.message || '暂停音箱失败';
+          emit();
+        });
+    } else {
+      playOnSpeaker(song);
+    }
+    return;
+  }
   const element = ensureAudio();
   // 页面刷新后队列从缓存恢复，但 <audio> 还没装载音源：必须先走 playCurrent 设置 src
   if (!element.getAttribute('src')) {
@@ -1769,6 +2077,10 @@ export function togglePlay() {
 export function restart() {
   const song = currentSong();
   if (!song) return;
+  if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    playOnSpeaker(song);
+    return;
+  }
   if (!audio || !audio.getAttribute('src')) {
     playCurrent();
     return;
@@ -1790,10 +2102,25 @@ export function restart() {
 }
 
 /** direction: 1 下一首，-1 上一首 */
-export function goTo(direction, fromEnded = false) {
+export function goTo(direction, _fromEnded = false) {
   const len = state.queue.length;
   if (len === 0) return;
   if (isAbs()) reportAbsProgress(true);
+
+  if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    let next = state.index + direction;
+    if (state.mode === 'shuffle' && direction > 0 && len > 1) {
+      for (let guard = 0; guard < 20 && next === state.index; guard += 1) {
+        next = Math.floor(Math.random() * len);
+      }
+    }
+    if (next < 0) next = state.mode === 'loop' ? len - 1 : 0;
+    else if (next >= len) next = state.mode === 'loop' ? 0 : len - 1;
+    state.index = next;
+    persist();
+    playCurrent();
+    return;
+  }
 
   if (state.mode === 'shuffle' && direction > 0) {
     let next = state.index;
@@ -1811,16 +2138,8 @@ export function goTo(direction, fromEnded = false) {
   }
 
   let next = state.index + direction;
-  if (next < 0) {
-    next = state.mode === 'loop' && fromEnded ? len - 1 : 0;
-  } else if (next >= len) {
-    next = state.mode === 'loop' ? 0 : len - 1;
-  }
-  if (next === state.index && fromEnded && state.mode === 'sequence') {
-    state.playing = false;
-    emit();
-    return;
-  }
+  if (next < 0) next = len - 1;
+  else if (next >= len) next = 0;
   withFadeOut(() => {
     state.index = next;
     persist();
@@ -1829,6 +2148,11 @@ export function goTo(direction, fromEnded = false) {
 }
 
 export function seek(seconds) {
+  if (state.speakerMode) {
+    state.error = '投放到小爱音箱时暂不支持拖动进度，可切歌或点章节列表跳转';
+    emit();
+    return;
+  }
   const element = ensureAudio();
   const song = currentSong();
   if (!song || !Number.isFinite(element.duration)) return;
@@ -1844,11 +2168,23 @@ export function seek(seconds) {
   emit();
 }
 
+/** 有声书快退/快进步长（秒）：读取当前媒体库配置，15–90 秒内任意整数，默认 15 */
+export function getAbsSkipSeconds() {
+  const value = Number(state.config?.absSkipSeconds);
+  if (!Number.isFinite(value)) return 15;
+  return Math.min(90, Math.max(15, Math.round(value)));
+}
+
 /**
  * 有声书前进/后退：默认各 15 秒；跨章节时自动切到对应章节音频并定位到章节内偏移。
  * 非有声书媒体库退化为普通 seek。
  */
 export function skipSeconds(delta) {
+  if (state.speakerMode) {
+    state.error = `投放到小爱音箱时暂不支持±${getAbsSkipSeconds()} 秒跳转，可点章节列表跳转`;
+    emit();
+    return;
+  }
   const element = ensureAudio();
   const song = currentSong();
   if (!song) return;
@@ -1992,6 +2328,16 @@ function withFadeOut(change) {
 export function setVolume(value) {
   const volume = Math.max(0, Math.min(1, Number(value) || 0));
   state.volume = volume;
+  if (state.speakerMode && api && hasSpeakerBridge(speakerConfig())) {
+    speakerControl(api, speakerConfig(), 'volume', { deviceId: state.speakerDeviceId, volume: Math.round(volume * 100) })
+      .catch((err) => {
+        state.error = err?.message || '调节音箱音量失败';
+        emit();
+      });
+    persist();
+    emit();
+    return;
+  }
   cancelFade();
   if (audio) audio.volume = volume;
   persist();
@@ -2193,7 +2539,7 @@ function preloadNeighbors() {
   const len = state.queue.length;
   if (len <= 1) return;
   let nextIndex = state.index + 1;
-  if (nextIndex >= len) nextIndex = state.mode === 'loop' ? 0 : -1;
+  if (nextIndex >= len) nextIndex = state.mode === 'shuffle' ? -1 : 0;
   if (nextIndex >= 0) preloadCover(state.queue[nextIndex], 512);
   if (state.index - 1 >= 0) preloadCover(state.queue[state.index - 1], 512);
 }
@@ -2614,13 +2960,28 @@ export async function toggleCurrentStarred() {
     const next = inChapter.length === 0;
     try {
       if (next) {
-        const time = currentBookTime(song);
-        const title = `${abs.bookTitle} · ${song.title} · ${formatDuration(audio?.currentTime || 0)}`;
-        const created = await absCreateBookmark(api, state.config, abs.itemId, time, title);
-        state.bookmarks = [...state.bookmarks, created || { libraryItemId: abs.itemId, time, title }];
+        const time = Math.round(currentBookTime(song));
+        const title = `${abs.bookTitle} · ${song.title} · ${formatDuration(state.currentTime || 0)}`;
+        await absCreateBookmark(api, state.config, abs.itemId, time, title);
+        // 以服务端书签列表为准，确保后续取消收藏使用与服务器一致的时间戳
+        let synced = null;
+        try {
+          synced = await absGetBookmarks(api, state.config, abs.itemId);
+        } catch {
+          synced = null;
+        }
+        if (Array.isArray(synced) && synced.some((b) => Math.abs(Number(b.time) - time) <= 2)) {
+          state.bookmarks = synced;
+        } else {
+          state.bookmarks = [...state.bookmarks, { libraryItemId: abs.itemId, time, title }];
+        }
       } else {
-        await absDeleteBookmark(api, state.config, abs.itemId, inChapter[0].time);
-        state.bookmarks = state.bookmarks.filter((b) => b !== inChapter[0]);
+        const target = inChapter[0];
+        // 删除接口不同版本返回空串 / 纯文本 / HTML，absCall 对 DELETE 已忽略响应体
+        await absDeleteBookmark(api, state.config, abs.itemId, target.time);
+        state.bookmarks = state.bookmarks.filter((b) => !(
+          b.libraryItemId === abs.itemId && Math.abs(Number(b.time) - Number(target.time)) <= 2
+        ));
       }
     } catch (error) {
       state.error = `收藏失败：${error?.message || error}`;
