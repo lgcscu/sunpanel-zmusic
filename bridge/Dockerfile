@@ -34,6 +34,6 @@ EXPOSE 8099
 
 # 管理页 / 返回 200 即视为存活（容器内访问来源为 127.0.0.1，属于允许的局域网来源）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD-SHELL wget -q -O /dev/null "http://127.0.0.1:$PORT/" || exit 1
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/" || exit 1
 
 CMD ["node", "src/index.js"]
