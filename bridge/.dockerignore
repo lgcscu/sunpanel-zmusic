@@ -1,0 +1,13 @@
+# 构建上下文只需要 package.json 与 src/，其余文件不进入镜像
+node_modules
+npm-debug.log
+*.log
+.env
+.env.*
+test
+data
+*.md
+Dockerfile
+.dockerignore
+docker-compose.yml
+nas-compose.yml

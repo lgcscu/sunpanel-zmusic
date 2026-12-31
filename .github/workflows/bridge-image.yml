@@ -1,0 +1,82 @@
+name: Bridge Docker Image
+
+# 构建并推送「极音乐 · 小爱音箱桥接服务」镜像到 GitHub Container Registry（GHCR）：
+#   ghcr.io/<owner>/zmusic-xiaoai-bridge:<version> / :latest
+# 仅在 bridge/ 目录或本工作流变化时触发；发布 v* tag 时自动打上与 tag 一致的版本号。
+#
+# 说明：本仓库为 sha256 对象格式，actions/checkout 拉取指定 commit 时会失败，
+# 因此这里改用 GitHub API 下载源码压缩包，稳定且不需要 git 历史。
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+    paths:
+      - 'bridge/**'
+      - '.github/workflows/bridge-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${{ github.repository }}/tarball/${{ github.sha }}" \
+            -o source.tar.gz
+          tar -xzf source.tar.gz -C source --strip-components=1
+          test -f source/bridge/Dockerfile
+          test -f source/bridge/package.json
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/zmusic-xiaoai-bridge
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,format=short
+          labels: |
+            org.opencontainers.image.title=zmusic-xiaoai-bridge
+            org.opencontainers.image.description=XiaoAi speaker bridge for the ZMusic Sun-Panel V2 micro app
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: source/bridge
+          file: source/bridge/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true

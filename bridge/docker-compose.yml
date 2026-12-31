@@ -1,0 +1,44 @@
+# 极音乐 · 小爱音箱桥接服务 —— 标准 Docker Compose 部署示范
+#
+# 使用步骤：
+#   1. 在存放本文件的目录下新建 .env 文件（可复制 .env.example），把 ADMIN_TOKEN 改成自己的强口令；
+#   2. 执行：docker compose up -d
+#   3. 浏览器打开 http://<NAS 的局域网 IP>:8099/ ，输入管理口令后：
+#        - 点击「获取二维码」，用米家 App 扫码登录（账号密码不经过本服务，仅保存扫码后的登录凭据）；
+#        - 点击「刷新设备」并勾选要投放的小爱音箱，点击「保存所选」；
+#        - 如音箱与 NAS 不在同一网段，填写「音箱拉流地址」（如 http://192.168.1.10:8099）并保存；
+#        - 在「投播自检」填入一个音箱可直连的音频 URL，点击「投送到所选设备」验证链路。
+#   4. 在 Sun-Panel 的「极音乐·有声书设置 → 小爱音箱投放（可选）」中填写：
+#        桥接服务地址：http://<NAS 的局域网 IP>:8099
+#        管理口令：与上面的 ADMIN_TOKEN 相同
+#
+# 安全提示：
+#   - 服务只接受局域网来源访问，请勿通过公网反向代理 / 端口映射暴露到互联网；
+#   - 管理口令请使用 12 位以上的随机字符串，不要使用示例值；
+#   - 所有登录凭据与管理配置仅保存在挂载卷 ./bridge-data 中（文件权限 0600）。
+
+services:
+  zmusic-bridge:
+    image: ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+    container_name: zmusic-bridge
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      PORT: "8099"
+      DATA_DIR: /data
+      # 管理口令：微应用设置页与桥接管理页共用。
+      # 推荐写法（从同目录 .env 读取，未设置时 compose 会直接报错提醒）：
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?请先在 .env 中设置 ADMIN_TOKEN 管理口令}"
+      # 如果所用 NAS 的 Compose 界面不支持 .env 变量，可改为直接填写强口令：
+      # ADMIN_TOKEN: "请替换为自定义强口令"
+    volumes:
+      - ./bridge-data:/data
+    security_opt:
+      - no-new-privileges:true
+    # Dockerfile 已内置 HEALTHCHECK；如需自定义可取消注释
+    # healthcheck:
+    #   test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8099/ || exit 1"]
+    #   interval: 30s
+    #   timeout: 5s
+    #   retries: 3

@@ -1,0 +1,27 @@
+# 极音乐 · 小爱音箱桥接服务 —— NAS（极空间 / 群晖 / 威联通等）Compose 界面用
+#
+# 与同目录 docker-compose.yml 等价，区别是不依赖 .env 变量插值，
+# 适合在 NAS 的「Docker → Compose / 项目」网页表单里直接粘贴。
+#
+# 使用方法：
+#   1. 把下面的 ADMIN_TOKEN 改成自己的强口令（至少 12 位随机字符，不要使用示例值）；
+#   2. 把 volumes 的宿主机路径改成 NAS 上实际想保存配置的共享文件夹；
+#   3. 启动后浏览器访问 http://<NAS 局域网 IP>:8099/ 完成扫码登录与设备选择。
+#
+# 提醒：服务只允许局域网来源访问，请勿做公网端口映射或公网反向代理。
+
+services:
+  zmusic-bridge:
+    image: ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+    container_name: zmusic-bridge
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      PORT: "8099"
+      DATA_DIR: /data
+      ADMIN_TOKEN: "请替换为自定义强口令"
+    volumes:
+      - ./zmusic-bridge-data:/data
+    security_opt:
+      - no-new-privileges:true
