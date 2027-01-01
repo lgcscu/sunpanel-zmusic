@@ -62,8 +62,7 @@ jobs:
           set -euo pipefail
           IMAGES="ghcr.io/${{ github.repository_owner }}/zmusic-bridge"
           if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
-            IMAGES="${IMAGES}
-docker.io/${DOCKERHUB_USERNAME}/zmusic-bridge"
+            IMAGES="${IMAGES}"$'\n'"docker.io/${DOCKERHUB_USERNAME}/zmusic-bridge"
           fi
           {
             echo "images<<EOF"
