@@ -85,7 +85,7 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 
 **小爱音箱投放（新增，可选）**
 
-- 配套桥接服务已发布 Docker 镜像 `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`，支持 amd64 与 arm64，一条 compose 即可部署在 NAS 上。
+- 配套桥接服务已发布 Docker 镜像 `ghcr.io/lgcscu/zmusic-bridge:2.0.0`，支持 amd64 与 arm64，一条 compose 即可部署在 NAS 上。
 - 在设置页填入桥接服务地址与管理口令，刷新并选中音箱后，点卡片上的 MI 图标即可投放；投放中图标旋转，点一下切回本机播放。
 - 投放后整条播放队列交给桥接服务托管：自动连播与切歌、暂停恢复、定时停止、有声书按章节快退快进与跨章都在音箱端执行，关掉微应用页面也会继续。音乐卡片的「上一首 / 下一首」是切歌，投放到音箱时音乐进度条只读；有声书「上一首 / 下一首」是 ±15–90 秒快退快进，进度条可拖动（按字节比例估算位置，可能有 1–3 秒误差）。
 - 本机播放中点击 MI 从当前位置续播；切回本机或页面刷新后重新投放会自动接管桥接上仍存在的会话；桥接容器重启后会话显示「已中断」，点播放从原位置续播。
@@ -119,15 +119,15 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 ## 六、安装包校验值
 
 - 文件：`packages/lgcscu-zmusic-2.0.0.zip`
-- 大小：295,541 字节
-- SHA-256：`4cc766ec0afc038527330889d18fcbe385792e902f49b3472197b5198e66b26a`
+- 大小：295,534 字节
+- SHA-256：`8fb8843fc1ce01ba52b0600eb0e05dae3f2ca6e7b07183b55a8a0cffd29d6b16`
 - 包内文件：`app.json`、`icon.png`、`locales/en-US.json`、`locales/zh-CN.json`、`main.js`、`sun-panel-logo.png`
 
 ---
 
 ## 七、桥接服务与部署资料
 
-- 镜像：`ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`（同时提供 `latest` 与 `2.0.0` 标签）
+- 镜像：`ghcr.io/lgcscu/zmusic-bridge:2.0.0`（同时提供 `latest` 与 `2.0.0` 标签；旧名 `zmusic-xiaoai-bridge` 已停更，请使用新镜像名）
 - 架构：linux/amd64、linux/arm64
 - 部署文档：[`bridge/README.md`](../bridge/README.md)（compose、NAS 图形 Compose、docker run 三种方式、会话接口说明、风控声明）
 - 标准 compose 示范：[`bridge/docker-compose.yml`](../bridge/docker-compose.yml)，口令放在同目录 `.env`（参考 `.env.example`）

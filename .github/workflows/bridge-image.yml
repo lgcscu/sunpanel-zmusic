@@ -1,11 +1,19 @@
 name: Bridge Docker Image
 
-# 构建并推送「极音乐 · 小爱音箱桥接服务」镜像到 GitHub Container Registry（GHCR）：
-#   ghcr.io/<owner>/zmusic-xiaoai-bridge:<version> / :latest
+# 构建并推送「极音乐 · 小爱音箱桥接服务」镜像：
+#   GHCR：      ghcr.io/<owner>/zmusic-bridge:<version> / :latest
+#   Docker Hub：docker.io/<dockerhub-user>/zmusic-bridge:<version>（可选，配置 secrets 后启用）
 # 仅在 bridge/ 目录或本工作流变化时触发；发布 v* tag 时自动打上与 tag 一致的版本号。
 #
-# 说明：本仓库为 sha256 对象格式，actions/checkout 拉取指定 commit 时会失败，
-# 因此这里改用 GitHub API 下载源码压缩包，稳定且不需要 git 历史。
+# 说明：
+# - 本仓库为 sha256 对象格式，actions/checkout 拉取指定 commit 时会失败，
+#   因此这里改用 GitHub API 下载源码压缩包，稳定且不需要 git 历史。
+# - 如需同步推送到 Docker Hub（Docker Hub 可直接搜索到，也可被各类国内加速站索引），
+#   在仓库 Settings → Secrets and variables → Actions 中添加：
+#     DOCKERHUB_USERNAME = Docker Hub 用户名
+#     DOCKERHUB_TOKEN    = Docker Hub Access Token（Read & Write）
+#   并在 Docker Hub 预先建好 public 仓库 <用户名>/zmusic-bridge。
+#   未配置这两个 secrets 时只推送 GHCR。
 
 on:
   push:
@@ -23,6 +31,9 @@ permissions:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Download source archive
         env:
@@ -45,6 +56,21 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Resolve image names
+        id: images
+        run: |
+          set -euo pipefail
+          IMAGES="ghcr.io/${{ github.repository_owner }}/zmusic-bridge"
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            IMAGES="${IMAGES}
+docker.io/${DOCKERHUB_USERNAME}/zmusic-bridge"
+          fi
+          {
+            echo "images<<EOF"
+            echo "${IMAGES}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -52,11 +78,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub (optional)
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
       - name: Extract metadata (tags, labels)
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/zmusic-xiaoai-bridge
+          images: ${{ steps.images.outputs.images }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -64,8 +97,8 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
             type=sha,format=short
           labels: |
-            org.opencontainers.image.title=zmusic-xiaoai-bridge
-            org.opencontainers.image.description=XiaoAi speaker bridge for the ZMusic Sun-Panel V2 micro app
+            org.opencontainers.image.title=zmusic-bridge
+            org.opencontainers.image.description=Playback session bridge for the ZMusic Sun-Panel V2 micro app
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
 

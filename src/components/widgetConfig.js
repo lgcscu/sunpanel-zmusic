@@ -722,7 +722,7 @@ export class WidgetConfig extends SunPanelPageElement {
         </button>
       </div>
       <div class="hint" style="margin:-4px 0 10px">
-        需在 NAS 上部署极音乐小爱音箱桥接服务（Docker 镜像 ghcr.io/lgcscu/zmusic-xiaoai-bridge）。
+        需在 NAS 上部署极音乐小爱音箱桥接服务（Docker 镜像 ghcr.io/lgcscu/zmusic-bridge）。
         米家扫码登录与账号凭据只保存在桥接服务本地，微应用不接触小米账号，仅通过合规网络接口下发播放指令。
         <br />
         本项目属于比较基础的个人自托管实现，参考了社区公开的小爱音箱 Docker 播放做法，仅供学习研究；

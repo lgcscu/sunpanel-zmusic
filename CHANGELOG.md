@@ -13,7 +13,7 @@
 
 ### Added
 
-- **小爱音箱投放（可选）**：配套桥接服务容器化，Docker 镜像 `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`（linux/amd64、linux/arm64），提供 `bridge/docker-compose.yml`、`bridge/.env.example`、`bridge/nas-compose.yml` 与部署文档 `bridge/README.md`；`.github/workflows/bridge-image.yml` 在 main 分支与 `v*` 标签下自动构建并推送 GHCR。
+- **小爱音箱投放（可选）**：配套桥接服务容器化，Docker 镜像 `ghcr.io/lgcscu/zmusic-bridge:2.0.0`（linux/amd64、linux/arm64），提供 `bridge/docker-compose.yml`、`bridge/.env.example`、`bridge/nas-compose.yml` 与部署文档 `bridge/README.md`；`.github/workflows/bridge-image.yml` 在 main 分支与 `v*` 标签下自动构建并推送 GHCR。
 - **卡片右上角按键常显**：定时剩余、红心收藏、切换媒体库、小爱音箱投放（MI）、打开音乐库，按卡片配置与状态逐个出现；切换媒体库只在该卡片配置了两套及以上媒体库时显示。
 - **设置页「卡片显示」与「播放控件」分组**：卡片显示含实时预览、卡片图标、封面样式、底色（封面背景 / 毛玻璃 / 纯色底）、不透明度与圆角；播放控件按媒体库 1 / 2 / 3 切换，音乐库开关歌词显示，有声书库设置快退快进 15–90 秒。
 - **进度条常显**：卡片底部歌词下方常驻进度条，支持点按与拖动定位；2×2 无歌词区。
@@ -25,6 +25,7 @@
 
 ### Changed
 
+- **桥接镜像更名为 `zmusic-bridge`**：Docker 镜像由 `ghcr.io/lgcscu/zmusic-xiaoai-bridge` 更名为 `ghcr.io/lgcscu/zmusic-bridge`（2.0.0 同版本覆盖，旧镜像名不再更新）；构建工作流支持可选同步推送到 Docker Hub（在仓库 Actions Secrets 配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 后生效，未配置时只推 GHCR）。
 - **小爱音箱投放交互调整**：音乐库卡片「上一首 / 下一首」为切歌，有声书为 ±秒快退快进；投放到音箱时音乐进度条只读，只有声书可拖动；定时停止在音箱模式下由桥接执行，关闭页面仍会到点停止；本机播放中点击 MI 投放从当前位置续播，再次点击切回本机时也从音箱当前位置继续；页面刷新后重进自动接管桥接上仍存在的会话，不重新投流；旧版桥接（无会话接口）自动降级到单曲 `/api/play`。
 - **底部控件统一为 6 / 5 / 4 键**：音乐 2×4、4×4 为随便听听、播放模式、上一首、播放 / 暂停、下一首、定时停止；音乐 2×2 去掉播放模式为 5 键；有声书为后退、播放 / 暂停、前进、定时停止 4 键。
 - **歌词区**：2×4、4×4 为单行歌词，随播放滚动；2×2 不显示歌词。

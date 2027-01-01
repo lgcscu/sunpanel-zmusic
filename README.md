@@ -90,7 +90,7 @@
 ```yaml
 services:
   zmusic-bridge:
-    image: ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+    image: ghcr.io/lgcscu/zmusic-bridge:2.0.0
     container_name: zmusic-bridge
     restart: unless-stopped
     ports:
@@ -151,7 +151,7 @@ npm run dev        # 开发预览
 cd bridge
 npm test           # 运行桥接服务测试
 npm start          # 使用本机 Node 22 启动
-docker build -t zmusic-xiaoai-bridge:2.0.0 .
+docker build -t zmusic-bridge:2.0.0 .
 ```
 
 ## 应用内配置

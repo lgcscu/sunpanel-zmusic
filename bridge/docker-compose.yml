@@ -19,7 +19,7 @@
 
 services:
   zmusic-bridge:
-    image: ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+    image: ghcr.io/lgcscu/zmusic-bridge:2.0.0
     container_name: zmusic-bridge
     restart: unless-stopped
     ports:

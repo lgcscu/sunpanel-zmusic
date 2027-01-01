@@ -8,8 +8,8 @@
 
 FROM node:22-alpine
 
-LABEL org.opencontainers.image.title="zmusic-xiaoai-bridge" \
-      org.opencontainers.image.description="XiaoAi speaker bridge for the ZMusic Sun-Panel V2 micro app" \
+LABEL org.opencontainers.image.title="zmusic-bridge" \
+      org.opencontainers.image.description="Playback session bridge for the ZMusic Sun-Panel V2 micro app" \
       org.opencontainers.image.source="https://github.com/lgcscu/sunpanel-zmusic" \
       org.opencontainers.image.url="https://github.com/lgcscu/sunpanel-zmusic" \
       org.opencontainers.image.documentation="https://github.com/lgcscu/sunpanel-zmusic/blob/main/bridge/README.md" \

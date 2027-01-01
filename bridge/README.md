@@ -1,6 +1,6 @@
-# 极音乐 · 小爱音箱桥接服务（zmusic-xiaoai-bridge）
+# 极音乐 · 小爱音箱桥接服务（zmusic-bridge）
 
-> 适用版本：v2.0.0 · 官方镜像：`ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`（同时提供 `latest`）
+> 适用版本：v2.0.0 · 官方镜像：`ghcr.io/lgcscu/zmusic-bridge:2.0.0`（同时提供 `latest`）
 
 这是「极音乐·有声书」Sun-Panel V2 微应用的可选配套服务：把音乐与有声书投送到小爱音箱播放，并由桥接服务接管整条播放会话（队列连播、自动切歌、暂停恢复、定时停止、有声书快进快退与拖动）。**不启用小爱音箱投放时无需部署本服务**，微应用本体可独立使用。
 
@@ -36,7 +36,7 @@ docker compose logs --tail=50      # 确认已启动且健康检查通过
 ```yaml
 services:
   zmusic-bridge:
-    image: ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+    image: ghcr.io/lgcscu/zmusic-bridge:2.0.0
     container_name: zmusic-bridge
     restart: unless-stopped
     ports:
@@ -56,7 +56,7 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
   -p 8099:8099 \
   -e ADMIN_TOKEN='请替换为自定义强口令' \
   -v "$(pwd)/bridge-data:/data" \
-  ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0
+  ghcr.io/lgcscu/zmusic-bridge:2.0.0
 ```
 
 ### 配置项说明
@@ -141,11 +141,11 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 
 ```bash
 cd bridge
-docker build -t zmusic-xiaoai-bridge:2.0.0 .
+docker build -t zmusic-bridge:2.0.0 .
 docker run -d --name zmusic-bridge -p 8099:8099 \
   -e ADMIN_TOKEN='请替换为自定义强口令' \
   -v "$(pwd)/bridge-data:/data" \
-  zmusic-xiaoai-bridge:2.0.0
+  zmusic-bridge:2.0.0
 ```
 
 本地自测与长跑验证（无需容器，Node.js ≥ 22，零第三方依赖）：

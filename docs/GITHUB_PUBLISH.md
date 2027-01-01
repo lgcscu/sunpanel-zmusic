@@ -1,6 +1,6 @@
 # 发布与上架说明（v2.0.0）
 
-> 当前状态：`v2.0.0` 为本轮发布版本。卡片按手机等触屏浏览器重做，尺寸收为 `2×2 / 2×4 / 4×4`，新增小爱音箱投放（GHCR 镜像 `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`）与按键注解图集。中英文简介、更新日志与商店表单见 [`RELEASE_NOTES_v2.0.0.md`](RELEASE_NOTES_v2.0.0.md)。历史时间线见文末。
+> 当前状态：`v2.0.0` 为本轮发布版本。卡片按手机等触屏浏览器重做，尺寸收为 `2×2 / 2×4 / 4×4`，新增小爱音箱投放（GHCR 镜像 `ghcr.io/lgcscu/zmusic-bridge:2.0.0`）与按键注解图集。中英文简介、更新日志与商店表单见 [`RELEASE_NOTES_v2.0.0.md`](RELEASE_NOTES_v2.0.0.md)。历史时间线见文末。
 
 ## 1. 基本信息
 
@@ -13,7 +13,7 @@
 | 安装包 | `packages/lgcscu-zmusic-2.0.0.zip` |
 | 源码仓库 | <https://github.com/lgcscu/sunpanel-zmusic> |
 | 反馈方式 | GitHub Issues <https://github.com/lgcscu/sunpanel-zmusic/issues> |
-| 桥接镜像 | `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`、`latest`（linux/amd64、linux/arm64） |
+| 桥接镜像 | `ghcr.io/lgcscu/zmusic-bridge:2.0.0`、`latest`（linux/amd64、linux/arm64） |
 
 v2.0.0 保留双内容形态：媒体库 1 / 2 走 Subsonic 标准协议听音乐，媒体库 3 直连 Audiobookshelf 官方 API 听书；卡片交互改为悬停 / 点按显示控件，新增右上角常显按键与可选的小爱音箱投放。
 
@@ -68,8 +68,9 @@ Audiobookshelf 接入说明见 [`AUDIOBOOKSHELF.md`](AUDIOBOOKSHELF.md)；桥接
 
 镜像构建工作流用 REST tarball 下载源码（`GET /repos/{repo}/tarball/{sha}`），不依赖 Checkout。镜像标签：
 
-- `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`（发布版本，compose 示范使用）
-- `ghcr.io/lgcscu/zmusic-xiaoai-bridge:latest`
+- `ghcr.io/lgcscu/zmusic-bridge:2.0.0`（发布版本，compose 示范使用）
+- `ghcr.io/lgcscu/zmusic-bridge:latest`
+- 旧镜像名 `ghcr.io/lgcscu/zmusic-xiaoai-bridge` 已停更；工作流支持配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 后可选同步推送 Docker Hub
 
 ## 6. 安装包结构（v2.0.0）
 
@@ -99,15 +100,15 @@ unzip -p packages/lgcscu-zmusic-2.0.0.zip app.json
 - [x] `npm run lint` 通过，`npm run build`、`npm run pack` 成功。
 - [x] `packages/lgcscu-zmusic-2.0.0.zip` 已生成且结构符合第 6 节。
 - [x] GitHub 已推送 `main` 与 `v2.0.0` tag，Release 附件存在 `lgcscu-zmusic-2.0.0.zip`。
-- [x] GHCR 存在 `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0` 与 `latest`。
+- [x] GHCR 存在 `ghcr.io/lgcscu/zmusic-bridge:2.0.0` 与 `latest`。
 - [x] 仓库与文档已脱敏：不含个人邮箱、个人 NAS 地址与账号名。
 - [ ] 微应用商店上传 `lgcscu-zmusic-2.0.0.zip`，填写 `RELEASE_NOTES_v2.0.0.md` 中的简介、更新日志，并上传 5 张新图集。
 
 ## 8. 安装包校验值（v2.0.0）
 
 - 文件：`packages/lgcscu-zmusic-2.0.0.zip`
-- 大小：295,541 字节
-- SHA-256：`4cc766ec0afc038527330889d18fcbe385792e902f49b3472197b5198e66b26a`
+- 大小：295,534 字节
+- SHA-256：`8fb8843fc1ce01ba52b0600eb0e05dae3f2ca6e7b07183b55a8a0cffd29d6b16`
 
 ## 9. 版本时间线
 
