@@ -13,10 +13,27 @@
  * 用于避免配置存储与界面直接暴露密钥，不等同服务端 KMS 级保密。
  */
 
-const SECRET_FIELDS = ['password', 'token'];
+const SECRET_FIELDS = ['password', 'token', 'bridgeToken'];
 const KEY_MATERIAL = 'sunpanel-zmusic/secret-store/v1';
 const AES_PREFIX = 'enc:a1:';
 const XOR_PREFIX = 'enc:x1:';
+let secretPassphrase = '';
+let weakWarned = false;
+
+/** 设置用户自定义密钥口令：配置加密密钥由口令派生，不再仅依赖公开常量 */
+export function setSecretPassphrase(value) {
+  secretPassphrase = String(value || '');
+  aesKeyCache.clear();
+}
+
+export function hasSecretPassphrase() {
+  return Boolean(secretPassphrase);
+}
+
+/** 非安全上下文（HTTP）下缺乏 Web Crypto，凭证只能弱保护 */
+export function isWeakSecretStorage() {
+  return !globalThis.crypto?.subtle?.encrypt;
+}
 
 function toBase64(bytes) {
   let binary = '';
@@ -56,20 +73,22 @@ function xorTransform(bytes, scope) {
 
 const aesKeyCache = new Map();
 
-/** 按 scope 缓存派生密钥：同一轮保存/读取通常涉及多个字段，避免重复 SHA-256 与 importKey */
-function aesKey(scope) {
+/** 按 scope 缓存派生密钥：用户口令优先，未设置时兼容旧公开常量派生 */
+function aesKey(scope, useDefault = false) {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle?.digest || !subtle?.importKey) return Promise.resolve(null);
-  const cached = aesKeyCache.get(scope);
+  const keyId = `${useDefault ? 'default' : 'active'}:${scope}`;
+  const cached = aesKeyCache.get(keyId);
   if (cached) return cached;
+  const material = useDefault || !secretPassphrase ? KEY_MATERIAL : secretPassphrase;
   const task = (async () => {
-    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`${KEY_MATERIAL}|${scope}`));
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`${material}|${scope}`));
     return subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
   })().catch(() => {
-    aesKeyCache.delete(scope);
+    aesKeyCache.delete(keyId);
     return null;
   });
-  aesKeyCache.set(scope, task);
+  aesKeyCache.set(keyId, task);
   return task;
 }
 
@@ -83,8 +102,8 @@ export async function encryptSecret(value, scope) {
       const key = await aesKey(scope);
       if (!key) throw new Error('no aes key');
       const iv = new Uint8Array(12);
-      if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(iv);
-      else for (let i = 0; i < iv.length; i += 1) iv[i] = Math.floor(Math.random() * 256);
+      if (!globalThis.crypto?.getRandomValues) throw new Error('no secure random');
+      globalThis.crypto.getRandomValues(iv);
       const cipher = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text)));
       const packed = new Uint8Array(iv.length + cipher.length);
       packed.set(iv, 0);
@@ -94,24 +113,36 @@ export async function encryptSecret(value, scope) {
       // 回退到无依赖方案
     }
   }
+  if (!weakWarned) {
+    weakWarned = true;
+    console.warn('[zmusic] 当前非安全上下文（HTTP），凭证仅使用弱混淆保护；建议使用 HTTPS 或设置加密口令');
+  }
   return `${XOR_PREFIX}${toBase64(xorTransform(new TextEncoder().encode(text), scope))}`;
 }
 
-/** 解密单个凭证；非本模块密文（旧明文）原样返回 */
+/** 解密单个凭证；兼容旧公开常量密钥密文与旧明文 */
 export async function decryptSecret(value, scope) {
   const text = String(value ?? '');
   if (text.startsWith(AES_PREFIX)) {
     const subtle = globalThis.crypto?.subtle;
     if (subtle?.decrypt) {
       try {
-        const key = await aesKey(scope);
         const packed = fromBase64(text.slice(AES_PREFIX.length));
-        const plain = await subtle.decrypt(
-          { name: 'AES-GCM', iv: packed.slice(0, 12) },
-          key,
-          packed.slice(12),
-        );
-        return new TextDecoder().decode(plain);
+        const material = secretPassphrase ? [await aesKey(scope), await aesKey(scope, true)] : [await aesKey(scope)];
+        for (const key of material) {
+          if (!key) continue;
+          try {
+            const plain = await subtle.decrypt(
+              { name: 'AES-GCM', iv: packed.slice(0, 12) },
+              key,
+              packed.slice(12),
+            );
+            return new TextDecoder().decode(plain);
+          } catch {
+            // 尝试下一个候选密钥
+          }
+        }
+        return '';
       } catch {
         return '';
       }
@@ -137,6 +168,7 @@ function copiedConfig(raw) {
       next.libraries[slot] = lib && typeof lib === 'object' ? { ...lib } : lib;
     });
   }
+  if (raw.speaker && typeof raw.speaker === 'object') next.speaker = { ...raw.speaker };
   return next;
 }
 
@@ -148,6 +180,7 @@ function scopePairs(config) {
       if (lib && typeof lib === 'object') pairs.push([`libraries.${slot}`, lib]);
     });
   }
+  if (config.speaker && typeof config.speaker === 'object') pairs.push(['speaker', config.speaker]);
   return pairs;
 }
 

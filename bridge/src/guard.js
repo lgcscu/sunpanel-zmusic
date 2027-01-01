@@ -1,4 +1,6 @@
 // 回源目标主机校验：会话登记的媒体库主机白名单 + 云元数据地址兜底拦截
+import dns from 'node:dns/promises'
+import net from 'node:net'
 
 const METADATA_HOSTS = new Set([
   '169.254.169.254',
@@ -64,6 +66,47 @@ export function hostAllowed(url, allowedHosts = []) {
   if (!hostname) return false
   if (isMetadataHost(hostname)) return false
   const list = Array.isArray(allowedHosts) ? allowedHosts : []
-  if (!list.length) return true
+  if (!list.length) return false
   return list.includes(hostname) || list.includes(u.host.toLowerCase())
+}
+
+/**
+ * 解析并固定回源目标 IP，防止白名单校验与实际建连之间发生 DNS rebinding。
+ * 返回可直接传给 http(s).request 的 lookup 回调。
+ */
+export async function pinnedLookup(url, allowedHosts = []) {
+  const u = url instanceof URL ? url : parseHttpUrl(url)
+  if (!u || !hostAllowed(u, allowedHosts)) {
+    const err = new Error('音频地址不在媒体库主机白名单中')
+    err.code = 'HOST_NOT_ALLOWED'
+    throw err
+  }
+  const hostname = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  let chosen
+  const literal = net.isIP(hostname)
+  if (literal) {
+    if (isMetadataHost(hostname)) {
+      const err = new Error('目标地址被安全策略拦截')
+      err.code = 'HOST_NOT_ALLOWED'
+      throw err
+    }
+    chosen = { address: hostname, family: literal }
+  } else {
+    let records
+    try {
+      records = await dns.lookup(hostname, { all: true, verbatim: true })
+    } catch {
+      const err = new Error('目标主机域名无法解析')
+      err.code = 'ENOTFOUND'
+      throw err
+    }
+    if (!records.length || records.some((r) => isMetadataHost(r.address))) {
+      const err = new Error('目标地址被安全策略拦截')
+      err.code = 'HOST_NOT_ALLOWED'
+      throw err
+    }
+    chosen = records.find((r) => r.family === 4) || records[0]
+  }
+  const fixed = chosen
+  return (_hostname, _options, cb) => cb(null, fixed.address, fixed.family)
 }

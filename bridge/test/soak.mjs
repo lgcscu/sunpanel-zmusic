@@ -7,9 +7,22 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import v8 from 'node:v8'
+import {
+  SESSION_POLL_PLAYING_MS,
+  SESSION_POLL_PAUSED_MS,
+  SESSION_POLL_FAST_MS,
+  SESSION_POLL_VERIFY_MS,
+  SESSION_BACKOFF_MS,
+  DEFAULT_COMMAND_GAP_MS,
+  STREAM_TOKEN_TTL_MS,
+} from '../src/constants.js'
 import { makeApp, musicTrack, sleep, waitFor } from './app-helper.js'
 
 const MINUTES = Math.max(1, Number(process.env.SOAK_MINUTES) || 60)
+// SOAK_PROFILE=production 时使用生产默认参数（6h 令牌 TTL、380ms 指令间隔、5min 退避），
+// 适合 24h/72h 定时回归；默认 profile 压缩参数以便在 1h 内覆盖全部场景
+const PRODUCTION = String(process.env.SOAK_PROFILE || '').toLowerCase() === 'production'
 const REPORT = process.env.SOAK_REPORT || path.join(os.tmpdir(), 'zmusic-soak-report.json')
 const HOSTS = ['127.0.0.1']
 const STEP_TIMEOUT = 20_000
@@ -32,6 +45,9 @@ const counters = {
 }
 let currentCycle = 0
 let unhandledCount = 0
+const stepDurations = []
+const statusCodes = {}
+let cpuBaseline = process.cpuUsage()
 
 function ts() {
   return new Date().toISOString().slice(11, 19)
@@ -95,19 +111,32 @@ async function main() {
       { id: 'dev-a', name: '客厅音箱', hardware: 'LX99', byteRate: 8000 },
       { id: 'dev-b', name: '卧室音箱', hardware: 'LX06', byteRate: 8000 },
     ],
-    streamOptions: { ttlMs: 25_000, flushIntervalMs: 5000 },
-    sessionOptions: {
-      pollPlayingMs: 1200,
-      pollPausedMs: 2000,
-      pollPausedWindowMs: 60_000,
-      fastPollMs: 300,
-      verifyCastMs: 400,
-      graceMs: 3000,
-      backoffMs: [400, 800, 1500, 3000],
-      resumeVerifyMs: 300,
-      persistDelayMs: 200,
-    },
-    xiaomiOptions: { commandGapMs: 40, commandJitterMs: 0, refreshCooldownMs: 500 },
+    streamOptions: PRODUCTION ? { ttlMs: STREAM_TOKEN_TTL_MS } : { ttlMs: 25_000, flushIntervalMs: 5000 },
+    sessionOptions: PRODUCTION
+      ? {
+          pollPlayingMs: SESSION_POLL_PLAYING_MS,
+          pollPausedMs: SESSION_POLL_PAUSED_MS,
+          pollPausedWindowMs: 60_000,
+          fastPollMs: SESSION_POLL_FAST_MS,
+          verifyCastMs: SESSION_POLL_VERIFY_MS,
+          backoffMs: SESSION_BACKOFF_MS,
+          resumeVerifyMs: 700,
+          persistDelayMs: 1500,
+        }
+      : {
+          pollPlayingMs: 1200,
+          pollPausedMs: 2000,
+          pollPausedWindowMs: 60_000,
+          fastPollMs: 300,
+          verifyCastMs: 400,
+          graceMs: 3000,
+          backoffMs: [400, 800, 1500, 3000],
+          resumeVerifyMs: 300,
+          persistDelayMs: 200,
+        },
+    xiaomiOptions: PRODUCTION
+      ? { commandGapMs: DEFAULT_COMMAND_GAP_MS, commandJitterMs: 120, refreshCooldownMs: 60_000 }
+      : { commandGapMs: 40, commandJitterMs: 0, refreshCooldownMs: 500 },
   })
   const { cloud, media, store } = app
   const devA = cloud.getDevice('dev-a')
@@ -116,11 +145,13 @@ async function main() {
 
   const play = async (body) => {
     const res = await app.playSession(body)
+    statusCodes[res.status] = (statusCodes[res.status] || 0) + 1
     assert(res.status === 200, `playSession 失败 HTTP ${res.status}: ${JSON.stringify(res.data)}`)
     return res.data.snapshot
   }
   const cmd = async (action, extra = {}, deviceId = 'dev-a') => {
     const res = await app.command({ deviceId, action, ...extra })
+    statusCodes[res.status] = (statusCodes[res.status] || 0) + 1
     assert(res.status === 200, `command ${action} 失败 HTTP ${res.status}: ${JSON.stringify(res.data)}`)
     return res.data.snapshot
   }
@@ -143,8 +174,10 @@ async function main() {
     counters.steps += 1
     try {
       await fn()
+      stepDurations.push(Date.now() - t0)
       log(`  ok   ${name} (${((Date.now() - t0) / 1000).toFixed(1)}s)`)
     } catch (err) {
+      stepDurations.push(Date.now() - t0)
       failures.push({ cycle: currentCycle, step: name, error: String(err?.stack || err) })
       log(`  FAIL ${name}: ${err?.message || err}`)
       await reset()
@@ -529,14 +562,22 @@ async function main() {
     await cmd('stop', {}, 'dev-b')
   }
 
-  // 资源采样
+  // 资源采样：内存、CPU 累计、句柄/fd、GC 堆水位与落盘文件
   const sample = () => {
     const mem = process.memoryUsage()
+    const cpu = process.cpuUsage()
+    const v8heap = v8.getHeapStatistics()
     let streamsItems = 0
     try {
       streamsItems = app.api.streams.items.size
     } catch {
       // 忽略
+    }
+    let fdCount = -1
+    try {
+      if (process.platform === 'linux') fdCount = fs.readdirSync('/proc/self/fd').length
+    } catch {
+      // 非 Linux 环境不可用
     }
     const sizeOf = (file) => {
       try {
@@ -548,6 +589,10 @@ async function main() {
     return {
       rssMB: +(mem.rss / 1048576).toFixed(1),
       heapMB: +(mem.heapUsed / 1048576).toFixed(1),
+      v8UsedHeapMB: +(v8heap.used_heap_size / 1048576).toFixed(1),
+      cpuUserMs: Math.round((cpu.user - cpuBaseline.user) / 1000),
+      cpuSystemMs: Math.round((cpu.system - cpuBaseline.system) / 1000),
+      fdCount,
       handles: typeof process._getActiveHandles === 'function' ? process._getActiveHandles().length : -1,
       streamsItems,
       sessionsBytes: sizeOf(store.sessionsFile),
@@ -606,10 +651,15 @@ async function main() {
   await app.close()
   app.cleanup()
 
+  const sortedRt = [...stepDurations].sort((a, b) => a - b)
+  const pct = (p) => (sortedRt.length ? sortedRt[Math.min(sortedRt.length - 1, Math.ceil(sortedRt.length * p) - 1)] : 0)
   const summary = {
     startedAt: new Date(startedAt).toISOString(),
     endedAt: new Date().toISOString(),
+    profile: PRODUCTION ? 'production' : 'compressed',
     minutes: +((Date.now() - startedAt) / 60000).toFixed(2),
+    rtMs: { p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), max: sortedRt.at(-1) || 0 },
+    statusCodes,
     cycles: counters.cycles,
     steps: counters.steps,
     counters,

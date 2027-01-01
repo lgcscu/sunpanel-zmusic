@@ -1832,12 +1832,14 @@ export class Widget extends SunPanelWidgetElement {
     event?.stopPropagation?.();
     if (this._speakerBusy) return;
     this._speakerBusy = true;
+    this.requestUpdate();
     this._refreshHideTimer();
     try {
       if (player.getSpeakerState().mode) await player.disableSpeakerOutput();
       else await player.enableSpeakerOutput();
     } finally {
       this._speakerBusy = false;
+      this.requestUpdate();
       this._refreshHideTimer();
     }
   }

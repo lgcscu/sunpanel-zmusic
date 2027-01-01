@@ -2,6 +2,17 @@ import http from 'node:http'
 import https from 'node:https'
 import { createHash } from 'node:crypto'
 import { DEFAULT_HTTP_TIMEOUT } from './constants.js'
+import { pinnedLookup } from './guard.js'
+
+const XIAOMI_HOST_SUFFIXES = ['.xiaomi.com', '.mi.com']
+
+export function isXiaomiAuthHost(url, allowedHosts = []) {
+  const u = url instanceof URL ? url : (() => { try { return new URL(String(url)) } catch { return null } })()
+  if (!u) return false
+  const host = u.hostname.toLowerCase()
+  if (Array.isArray(allowedHosts) && allowedHosts.length) return allowedHosts.includes(host)
+  return host === 'xiaomi.com' || host === 'mi.com' || XIAOMI_HOST_SUFFIXES.some((s) => host.endsWith(s))
+}
 
 export function encodeForm(fields = {}) {
   return Object.entries(fields)
@@ -90,6 +101,7 @@ export function request(url, options = {}) {
     body,
     timeoutMs = DEFAULT_HTTP_TIMEOUT,
     binary = false,
+    lookup = null,
   } = options
   return new Promise((resolve, reject) => {
     let parsed
@@ -109,6 +121,7 @@ export function request(url, options = {}) {
           ...headers,
         },
         timeout: timeoutMs,
+        ...(lookup ? { lookup } : {}),
       },
       (res) => {
         const chunks = []
@@ -135,9 +148,20 @@ export function request(url, options = {}) {
 
 export async function requestWithRedirects(url, options = {}, maxRedirects = 10) {
   let cur = url
+  let headers = { ...(options.headers || {}) }
+  let lastHost = ''
   const allCookies = []
   for (let i = 0; i <= maxRedirects; i++) {
-    const res = await request(cur, options)
+    const parsed = new URL(cur)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('不允许的重定向协议')
+    if (!isXiaomiAuthHost(parsed, options.allowedHosts)) throw new Error('重定向目标主机不在小米域名白名单内')
+    if (lastHost && parsed.hostname.toLowerCase() !== lastHost) {
+      headers = { ...headers }
+      delete headers.Cookie
+      delete headers.Authorization
+    }
+    lastHost = parsed.hostname.toLowerCase()
+    const res = await request(cur, { ...options, headers })
     allCookies.push(...res.setCookie)
     const loc = res.location
     if (!loc || res.status < 300 || res.status >= 400) {
@@ -175,6 +199,7 @@ export function probeUrl(url, {
   timeoutMs = 8000,
   insecureTLS = false,
   validateHost = null,
+  allowedHosts = [],
 } = {}) {
   return new Promise((resolve) => {
     const attempt = (target, hdrs, hops) => {
@@ -195,55 +220,61 @@ export function probeUrl(url, {
       }
       const insecure = typeof insecureTLS === 'function' ? Boolean(insecureTLS(parsed)) : Boolean(insecureTLS)
       const transport = parsed.protocol === 'https:' ? https : http
-      const req = transport.request(
-        parsed,
-        {
-          method: 'GET',
-          headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-1', ...hdrs },
-          timeout: timeoutMs,
-          ...(insecure ? { rejectUnauthorized: false } : {}),
-        },
-        (res) => {
-          const status = res.statusCode || 0
-          const location = res.headers.location
-          const contentType = String(res.headers['content-type'] || '')
-          res.destroy()
-          if (status >= 300 && status < 400 && location) {
-            if (hops >= maxRedirects) {
-              resolve({ ok: false, status, host: parsed.host, error: '音频源重定向次数过多' })
+      pinnedLookup(parsed, allowedHosts).then((lookup) => {
+        const req = transport.request(
+          parsed,
+          {
+            method: 'GET',
+            headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-1', ...hdrs },
+            timeout: timeoutMs,
+            lookup,
+            ...(insecure ? { rejectUnauthorized: false } : {}),
+          },
+          (res) => {
+            const status = res.statusCode || 0
+            const location = res.headers.location
+            const contentType = String(res.headers['content-type'] || '')
+            res.destroy()
+            if (status >= 300 && status < 400 && location) {
+              if (hops >= maxRedirects) {
+                resolve({ ok: false, status, host: parsed.host, error: '音频源重定向次数过多' })
+                return
+              }
+              let next
+              try {
+                next = new URL(location, target)
+              } catch {
+                resolve({ ok: false, status, host: parsed.host, error: '音频源重定向地址无效' })
+                return
+              }
+              const clean = { ...hdrs }
+              delete clean.Authorization
+              delete clean.Cookie
+              attempt(next.toString(), clean, hops + 1)
               return
             }
-            let next
-            try {
-              next = new URL(location, target)
-            } catch {
-              resolve({ ok: false, status, host: parsed.host, error: '音频源重定向地址无效' })
-              return
-            }
-            const clean = { ...hdrs }
-            delete clean.Authorization
-            attempt(next.toString(), clean, hops + 1)
+            resolve({ ok: status >= 200 && status < 300, status, contentType, host: parsed.host })
+          }
+        )
+        const fail = (err) => {
+          if (isTlsCertificateError(err)) {
+            resolve({
+              ok: false,
+              host: parsed.host,
+              code: err.code,
+              tlsError: true,
+              error: `HTTPS 证书校验失败（${err.code}），如为自签名证书请在桥接管理页将该主机加入「允许自签名证书」`,
+            })
             return
           }
-          resolve({ ok: status >= 200 && status < 300, status, contentType, host: parsed.host })
+          resolve({ ok: false, host: parsed.host, code: err?.code || '', error: err?.code || err?.message || '网络错误' })
         }
-      )
-      const fail = (err) => {
-        if (isTlsCertificateError(err)) {
-          resolve({
-            ok: false,
-            host: parsed.host,
-            code: err.code,
-            tlsError: true,
-            error: `HTTPS 证书校验失败（${err.code}），如为自签名证书请在桥接管理页将该主机加入「允许自签名证书」`,
-          })
-          return
-        }
+        req.on('timeout', () => req.destroy(new Error('连接超时')))
+        req.on('error', fail)
+        req.end()
+      }, (err) => {
         resolve({ ok: false, host: parsed.host, code: err?.code || '', error: err?.code || err?.message || '网络错误' })
-      }
-      req.on('timeout', () => req.destroy(new Error('连接超时')))
-      req.on('error', fail)
-      req.end()
+      })
     }
     attempt(url, { ...headers }, 0)
   })

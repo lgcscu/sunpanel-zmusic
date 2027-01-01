@@ -1,13 +1,25 @@
 import http from 'node:http'
+import crypto from 'node:crypto'
 import { URL } from 'node:url'
 import { XiaomiClient } from './xiaomi.js'
 import { StreamRegistry } from './stream.js'
 import { SessionManager } from './session.js'
 import { probeUrl } from './http.js'
 import { hostAllowed, normalizeAllowedHosts } from './guard.js'
-import { BRIDGE_FEATURES } from './constants.js'
+import {
+  BRIDGE_FEATURES,
+  AUTH_CACHE_TTL_MS,
+  MAX_BODY_DRAIN_MS,
+  MAX_BODY_DRAIN_BYTES,
+} from './constants.js'
 
 const BRIDGE_VERSION = '2.0.0'
+const MAX_CONNECTIONS = 256
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+}
 
 function isPrivateIp(ip = '') {
   const clean = String(ip).replace(/^::ffff:/, '')
@@ -18,10 +30,10 @@ function isPrivateIp(ip = '') {
     if (a === 10 || a === 127) return true
     if (a === 172 && b >= 16 && b <= 31) return true
     if (a === 192 && b === 168) return true
-    if (a === 169 && b === 254) return true
+    // 169.254.*（含云元数据 169.254.169.254）与 fe80:* 链路本地地址一律拒绝
     return false
   }
-  return /^f[cd][0-9a-f]{2}:/i.test(clean) || /^fe80:/i.test(clean)
+  return /^f[cd][0-9a-f]{2}:/i.test(clean)
 }
 
 function sendJson(res, status, data) {
@@ -30,6 +42,7 @@ function sendJson(res, status, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(body),
+    ...SECURITY_HEADERS,
   })
   res.end(body)
 }
@@ -38,19 +51,27 @@ function readBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0
     let done = false
+    let drained = 0
+    let drainTimer = null
     const chunks = []
     req.on('data', (c) => {
-      if (done) return
+      if (done) {
+        // 超限后只丢弃余量；超过时长/字节阈值即断开，防止超大请求体占满 socket 与 CPU
+        drained += c.length
+        if (drained > MAX_BODY_DRAIN_BYTES) req.destroy()
+        return
+      }
       size += c.length
       if (size > maxBytes) {
         done = true
-        // 不再缓存后续数据，但保持读取让对端能收到 413 响应（直接 destroy 会导致客户端只看到连接被重置）
+        drainTimer = setTimeout(() => req.destroy(), MAX_BODY_DRAIN_MS)
         reject(Object.assign(new Error('请求体过大'), { status: 413 }))
         return
       }
       chunks.push(c)
     })
     req.on('end', () => {
+      if (drainTimer) clearTimeout(drainTimer)
       if (done) return
       done = true
       try {
@@ -61,6 +82,7 @@ function readBody(req, maxBytes = 64 * 1024) {
       }
     })
     req.on('error', (err) => {
+      if (drainTimer) clearTimeout(drainTimer)
       if (done) return
       done = true
       reject(err)
@@ -130,7 +152,7 @@ async function loadDevices(refresh){
 async function saveDevices(){try{const ids=[...$('deviceList').querySelectorAll('input:checked')].map(x=>x.value);await api('/api/devices/select',{deviceIds:ids});show('authState','已保存 '+ids.length+' 台默认设备');}catch(e){show('authState',e.message);}}
 async function saveConfig(){try{await api('/api/config',{publicBaseUrl:$('publicBase').value.trim(),insecureHosts:$('insecureHosts').value.split(',').map(s=>s.trim()).filter(Boolean)});show('configState','已保存');}catch(e){show('configState',e.message);}}
 async function saveInsecure(){try{await api('/api/config',{publicBaseUrl:$('publicBase').value.trim(),insecureHosts:$('insecureHosts').value.split(',').map(s=>s.trim()).filter(Boolean)});show('configState','已保存');}catch(e){show('configState',e.message);}}
-async function testPlay(){try{const d=await api('/api/play',{url:$('testUrl').value.trim()});show('testState',d);}catch(e){show('testState',e.message);}}
+async function testPlay(){try{const url=$('testUrl').value.trim();const h=new URL(url).hostname;const d=await api('/api/play',{url,allowedHosts:[h]});show('testState',d);}catch(e){show('testState',e.message);}}
 async function check(){try{const d=await api('/api/health');show('authState',{ok:true,loggedIn:d.loggedIn,features:d.features});const c=await api('/api/config');$('publicBase').value=c.publicBaseUrl||'';$('insecureHosts').value=(c.insecureHosts||[]).join(',');if(d.loggedIn)loadDevices(false);}catch(e){show('authState','鉴权失败：'+e.message);}}
 </script></body></html>`
 
@@ -140,6 +162,8 @@ export function createServer({ store, options = {} }) {
   const sessions = new SessionManager({ store, xiaomi, streams }, options.session || {})
 
   const authGuard = new Map()
+  const authCache = new Map()
+  const digest = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex')
   function isAuthBlocked(ip) {
     const rec = authGuard.get(ip)
     if (!rec) return false
@@ -159,15 +183,24 @@ export function createServer({ store, options = {} }) {
     authGuard.set(ip, rec)
   }
 
-  // 旧版 /api/play 兼容：未传 allowedHosts 时只允许该地址自身主机（限制重定向）
+  // 旧版 /api/play 兼容：强制提供允许的媒体库主机白名单，禁止空白名单回源任意内网
   function resolveLegacyHosts(url, body) {
-    const provided = normalizeAllowedHosts(body && body.allowedHosts)
-    if (provided.length) return provided
-    try {
-      return normalizeAllowedHosts([new URL(url).hostname])
-    } catch {
-      return []
-    }
+    return normalizeAllowedHosts(body && body.allowedHosts)
+  }
+
+  function verifyAuth(ip, token) {
+    const key = `${digest(ip)}|${digest(token)}|${digest(store.state.adminHash)}`
+    if ((authCache.get(key) || 0) > Date.now()) return Promise.resolve(true)
+    return store.verifyAdminTokenAsync(token).then((ok) => {
+      if (ok) {
+        if (authCache.size > 2000) {
+          const now = Date.now()
+          for (const [k, until] of authCache) if (until <= now) authCache.delete(k)
+        }
+        authCache.set(key, Date.now() + AUTH_CACHE_TTL_MS)
+      }
+      return ok
+    })
   }
 
   async function handle(req, res) {
@@ -194,7 +227,11 @@ export function createServer({ store, options = {} }) {
     }
 
     if (pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ...SECURITY_HEADERS,
+      })
       res.end(ADMIN_PAGE)
       return
     }
@@ -205,7 +242,7 @@ export function createServer({ store, options = {} }) {
     }
     const authHeader = String(req.headers.authorization || '')
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : String(req.headers['x-admin-token'] || '')
-    if (!store.verifyAdminToken(token)) {
+    if (!(await verifyAuth(ip, token))) {
       noteAuthFailure(ip)
       sendJson(res, 401, { error: '管理口令无效，请查看服务启动日志' })
       return
@@ -363,6 +400,7 @@ export function createServer({ store, options = {} }) {
           headers: body.headers || {},
           insecureTLS: insecure,
           validateHost: (u) => hostAllowed(u, allowedHosts),
+          allowedHosts,
         })
         console.log(`[play] target=${upstreamHost} devices=${targetIds.join(',')} probe=${probe.ok ? 'ok' : 'fail'} status=${probe.status ?? '-'} error=${probe.error || '-'} type=${probe.contentType || '-'}`)
         if (!probe.ok) {
@@ -419,7 +457,7 @@ export function createServer({ store, options = {} }) {
             if (pathname === '/api/pause') r = await xiaomi.pauseVerified(deviceId, dev?.hardware || '', { disabledModels: store.state.disabledModels || [] })
             else if (pathname === '/api/volume') r = await xiaomi.setVolume(deviceId, body.volume)
             else r = await xiaomi.operation(deviceId, pathname === '/api/resume' ? 'play' : 'stop')
-            results.push({ deviceId, ...r })
+            results.push({ deviceId, ok: r?.ok !== false && r?.state !== 'failed', ...r })
           } catch (err) {
             results.push({ deviceId, ok: false, error: err?.message || '控制失败' })
           }
@@ -449,14 +487,26 @@ export function createServer({ store, options = {} }) {
     const configured = String(store.state.publicBaseUrl || '').trim().replace(/\/+$/, '')
     if (configured) return configured
     const host = String(req.headers.host || '').replace(/^0\.0\.0\.0/, '127.0.0.1')
+    if (!host || host.length > 128 || !/^[a-z0-9.\-[\]:]+(:\d{1,5})?$/i.test(host) || host.includes('..')) {
+      throw Object.assign(new Error('请求 Host 头无效，请在桥接管理页设置「音箱拉流地址」'), { status: 400 })
+    }
     return `http://${host}`
   }
 
+  let activeConnections = 0
   const server = http.createServer((req, res) => {
     handle(req, res).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { error: '服务异常' })
       else res.destroy()
     })
+  })
+  server.on('connection', (socket) => {
+    activeConnections += 1
+    if (activeConnections > MAX_CONNECTIONS) {
+      socket.destroy()
+      return
+    }
+    socket.on('close', () => { activeConnections = Math.max(0, activeConnections - 1) })
   })
   let disposed = false
   function dispose() {

@@ -7,8 +7,11 @@ import {
   SESSION_BACKOFF_MS,
   SESSION_MAX_QUEUE,
   SESSION_CAST_GRACE_MS,
+  MAX_SESSION_BYTES,
+  MAX_SESSION_IDLE_MS,
+  MAX_ADVANCE_RETRIES,
 } from './constants.js'
-import { atomicWriteJson, readJsonFile } from './store.js'
+import { atomicWriteJson, atomicWriteJsonAsync, readJsonFile } from './store.js'
 import { hostAllowed, normalizeAllowedHosts, parseHttpUrl } from './guard.js'
 import { probeUrl } from './http.js'
 
@@ -110,9 +113,11 @@ export class SessionManager {
       ...options,
     }
     this.sessions = new Map()
+    this._deviceChains = new Map()
     this.closed = false
     this._persistTimer = null
     this._persistDirty = false
+    this._persistFlushing = false
     this._defaultBaseUrl = options.defaultBaseUrl || ''
     if (streams?.setOnDone) streams.setOnDone((id) => this.handleStreamDone(id))
     this._load()
@@ -155,6 +160,11 @@ export class SessionManager {
         const queue = this._cleanQueue(raw.queue, allowedHosts)
         const index = clamp(Number.isInteger(raw.index) ? raw.index : 0, 0, queue.length - 1)
         const now = Date.now()
+        if (['idle', 'interrupted', 'error'].includes(raw.state)
+          && now - (Number(raw.updatedAt) || 0) > MAX_SESSION_IDLE_MS) {
+          // 超过 24h 未活动的空闲/中断会话不再恢复
+          continue
+        }
         let state = ['idle', 'playing', 'connecting', 'paused', 'interrupted', 'error'].includes(raw.state)
           ? raw.state
           : 'idle'
@@ -218,9 +228,7 @@ export class SessionManager {
     session.startPending = false
     session.startRetries = 0
     session.stopStreak = 0
-    session.graceUntil = 0
     session.startAt = 0
-    session.wasPaused = false
   }
 
   _schedulePersist() {
@@ -241,15 +249,46 @@ export class SessionManager {
     this._saveAll()
   }
 
-  _saveAll() {
+  _saveAll(sync = false) {
     this._persistDirty = false
-    try {
-      const sessions = []
-      for (const session of this.sessions.values()) sessions.push(this._export(session))
-      atomicWriteJson(this.store.sessionsFile, { sessions })
-    } catch {
+    if (!sync && this._persistFlushing) {
       this._persistDirty = true
+      return
     }
+    const now = Date.now()
+    for (const [id, session] of this.sessions) {
+      if (['idle', 'interrupted', 'error'].includes(session.state)
+        && now - (session.updatedAt || 0) > MAX_SESSION_IDLE_MS) {
+        this._disposeSession(session)
+        this.sessions.delete(id)
+      }
+    }
+    const sessions = []
+    for (const session of this.sessions.values()) {
+      const exported = this._export(session)
+      if (Buffer.byteLength(JSON.stringify(exported), 'utf8') <= MAX_SESSION_BYTES) {
+        sessions.push(exported)
+        continue
+      }
+      // 单会话过大时只保留当前曲目附近，避免整块状态文件膨胀
+      const keep = Math.min(exported.queue.length, 8)
+      const start = clamp(exported.index - 2, 0, Math.max(0, exported.queue.length - keep))
+      exported.queue = exported.queue.slice(start, start + keep)
+      exported.index = clamp(exported.index - start, 0, exported.queue.length - 1)
+      if (Buffer.byteLength(JSON.stringify(exported), 'utf8') <= MAX_SESSION_BYTES) sessions.push(exported)
+    }
+    if (sync) {
+      try {
+        atomicWriteJson(this.store.sessionsFile, { sessions })
+      } catch {
+        // 关闭时写入失败不阻塞退出
+      }
+      return
+    }
+    this._persistFlushing = true
+    atomicWriteJsonAsync(this.store.sessionsFile, { sessions })
+      .catch(() => { this._persistDirty = true })
+      .finally(() => { this._persistFlushing = false })
   }
 
   /* ------------------------------ 对外接口 ------------------------------ */
@@ -263,9 +302,22 @@ export class SessionManager {
     return session ? this._snapshot(session) : null
   }
 
-  async startSession(body = {}, context = {}) {
-    if (this.closed) throw new Error('服务正在关闭')
-    const device = await this._resolveDevice(body.deviceId)
+  _exclusiveDevice(deviceId, fn) {
+    const key = String(deviceId || '')
+    const prev = this._deviceChains.get(key) || Promise.resolve()
+    const next = prev.then(fn, fn)
+    this._deviceChains.set(key, next.catch(() => undefined))
+    return next
+  }
+
+  startSession(body = {}, context = {}) {
+    if (this.closed) return Promise.reject(new Error('服务正在关闭'))
+    return this._resolveDevice(body.deviceId).then((device) => (
+      this._exclusiveDevice(device.id, () => this._startSessionInner(device, body, context))
+    ))
+  }
+
+  async _startSessionInner(device, body = {}, context = {}) {
     const allowedHosts = normalizeAllowedHosts(body.allowedHosts)
     if (!allowedHosts.length) throw userError('缺少媒体库主机白名单')
     const queue = this._cleanQueue(body.queue, allowedHosts)
@@ -314,7 +366,8 @@ export class SessionManager {
       interrupted: false,
       error: '',
       timer: normalizeIncomingTimer(body.timer),
-      revision: 1,
+      // 修订号跨会话保持单调递增（时间戳基准），避免新会话 revision 回到 1 被客户端当成过期快照丢弃
+      revision: Math.max(Date.now(), (Number(previous?.revision) || 0) + 1),
       updatedAt: now,
       streamDone: false,
       pausedAt: 0,
@@ -353,6 +406,8 @@ export class SessionManager {
         throw userError('音箱会话已结束，请重新投放')
       }
       session._cmdBusy = true
+      // 用户命令到达即撤销挂起的自动切歌重试，避免旧定时器在暂停/切歌/拖动后再投流出声
+      this._clearAdvanceRetry(session)
       const epoch = ++session._opEpoch
       try {
         return await fn(epoch)
@@ -444,7 +499,7 @@ export class SessionManager {
           if (Number(info.status) === PLAY_STATUS_PLAYING) {
             const cloudPos = normalizePos(info.position)
             const expectedCloudPos = Math.max(0, target - session.streamStart)
-            if (cloudPos >= 0 && (Math.abs(cloudPos - expectedCloudPos) <= 15 || expectedCloudPos <= 2)) {
+            if (cloudPos >= 0 && Math.abs(cloudPos - expectedCloudPos) <= 15) {
               const now = Date.now()
               session.state = 'playing'
               session.interrupted = false
@@ -820,6 +875,7 @@ export class SessionManager {
       headers: item.headers,
       insecureTLS: insecureHosts.includes(host),
       validateHost: (u) => hostAllowed(u, session.allowedHosts),
+      allowedHosts: session.allowedHosts,
       timeoutMs: 8000,
     })
     if (!result.ok) {
@@ -866,11 +922,20 @@ export class SessionManager {
     const base = session.publicBaseUrl || String(this.store.state.publicBaseUrl || this._defaultBaseUrl || '').replace(/\/+$/, '')
     if (!base) throw new Error('缺少音箱可访问的桥接服务地址，请在桥接管理页设置「音箱拉流地址」')
     const streamUrl = `${base}/api/stream?token=${encodeURIComponent(entry.token)}`
-    const res = await this.xiaomi.playUrl(session.deviceId, streamUrl, device.hardware || '', {
-      audioId: item.audioId || '',
-      disabledModels: this.store.state.disabledModels || [],
-    })
-    if (!res || !res.ok) throw new Error(res?.error || '音箱未受理播放指令')
+    let res
+    try {
+      res = await this.xiaomi.playUrl(session.deviceId, streamUrl, device.hardware || '', {
+        audioId: item.audioId || '',
+        disabledModels: this.store.state.disabledModels || [],
+      })
+    } catch (err) {
+      this.streams.remove(entry.id)
+      throw err
+    }
+    if (!res || !res.ok) {
+      this.streams.remove(entry.id)
+      throw new Error(res?.error || '音箱未受理播放指令')
+    }
     if (this.sessions.get(session.deviceId) !== session) return
     const now = Date.now()
     session.streamStart = pos
@@ -888,7 +953,6 @@ export class SessionManager {
     session.startRetries = 0
     session.stopStreak = 0
     session.startAt = now
-    session.graceUntil = now + this.options.graceMs
     session._opEpoch = epoch
     session._advanceRetryIdx = 0
     session.updatedAt = now
@@ -919,6 +983,14 @@ export class SessionManager {
       clearTimeout(session._timerHandle)
       session._timerHandle = null
     }
+  }
+
+  _clearAdvanceRetry(session) {
+    if (session._advanceHandle) {
+      clearTimeout(session._advanceHandle)
+      session._advanceHandle = null
+    }
+    session._advanceRetryIdx = 0
   }
 
   _schedulePoll(session, delayMs) {
@@ -957,13 +1029,14 @@ export class SessionManager {
     if (timer.type === 'tracks') {
       return { active: true, type: 'tracks', tracksLeft: timer.tracksLeft, tracksTotal: timer.tracksTotal }
     }
+    const remainingSec = Math.max(0, round3((timer.endsAt - now) / 1000))
     return {
       active: true,
       type: timer.type,
       endsAt: timer.endsAt,
-      minutes: timer.minutes || 0,
+      minutes: timer.type === 'minutes' ? round3(remainingSec / 60) : (timer.minutes || 0),
       clock: timer.clock || '',
-      remainingSec: Math.max(0, Math.round((timer.endsAt - now) / 1000)),
+      remainingSec,
     }
   }
 
@@ -1221,8 +1294,11 @@ export class SessionManager {
       return
     }
 
-    // 刚投流时的起播宽限：部分设备前几秒返回停止/暂停状态
-    if (session.startPending && (status === 0 || status === 2 || status < 0)) {
+    // 刚投流时的起播宽限：部分设备前几秒返回停止/暂停状态；
+    // 短曲若流已读完且播放位置已到结尾，不再进入宽限重复投流
+    const shortTrackFinished = session.streamDone
+      && ((dur > 0 && predicted >= dur - 2) || now >= this._expectedEndAt(session) - 500)
+    if (session.startPending && !shortTrackFinished && (status === 0 || status === 2 || status < 0)) {
       session.stopStreak = (session.stopStreak || 0) + 1
       const elapsed = now - (session.startAt || 0)
       if ((session.stopStreak >= 3 && elapsed >= 3500) || elapsed >= this.options.graceMs) {
@@ -1394,26 +1470,42 @@ export class SessionManager {
 
   _scheduleAutoAdvanceRetry(session) {
     if (session._advanceHandle) clearTimeout(session._advanceHandle)
+    session._advanceHandle = null
+    const retryIdx = Number(session._advanceRetryIdx) || 0
+    if (retryIdx >= MAX_ADVANCE_RETRIES) {
+      session.state = 'error'
+      session.error = '自动播放下一首失败次数过多，请点播放重试'
+      session.updatedAt = Date.now()
+      session.revision++
+      this._persistNow()
+      this._clearPoll(session)
+      return
+    }
     const backoff = Array.isArray(this.options.backoffMs) ? this.options.backoffMs : SESSION_BACKOFF_MS
-    const idx = Math.min(session._advanceRetryIdx || 0, backoff.length - 1)
-    session._advanceRetryIdx = (session._advanceRetryIdx || 0) + 1
+    const wait = backoff[Math.min(retryIdx, backoff.length - 1)]
+    const castId = session.castId
+    const index = session.index
     session._advanceHandle = setTimeout(() => {
       session._advanceHandle = null
       if (this.closed || this.sessions.get(session.deviceId) !== session) return
+      if (session.state !== 'connecting' || session.castId !== castId || session.index !== index) return
       this._exclusive(session, async () => {
+        if (session.state !== 'connecting' || session.castId !== castId || session.index !== index) return
         const pos = clamp(Number(session.posBase) || 0, 0, Number(session.queue[session.index]?.duration) || 0)
         try {
           await this._cast(session, pos)
         } catch (err) {
+          if (this.sessions.get(session.deviceId) !== session) return
           session.state = 'connecting'
           session.error = `自动播放下一首失败，正在重试：${err?.message || '投播失败'}`
           session.updatedAt = Date.now()
           session.revision++
           this._schedulePersist()
+          session._advanceRetryIdx = retryIdx + 1
           this._scheduleAutoAdvanceRetry(session)
         }
       }).catch(() => {})
-    }, backoff[idx])
+    }, wait)
     session._advanceHandle.unref?.()
   }
 
@@ -1423,10 +1515,7 @@ export class SessionManager {
     session._opEpoch = (session._opEpoch || 0) + 1
     this._clearPoll(session)
     this._clearTimerHandle(session)
-    if (session._advanceHandle) {
-      clearTimeout(session._advanceHandle)
-      session._advanceHandle = null
-    }
+    this._clearAdvanceRetry(session)
   }
 
   close() {
@@ -1444,18 +1533,19 @@ export class SessionManager {
       clearTimeout(this._persistTimer)
       this._persistTimer = null
     }
-    this._saveAll()
+    this._saveAll(true)
   }
 
   _cleanQueue(rawQueue, allowedHosts) {
     if (!Array.isArray(rawQueue) || rawQueue.length === 0) throw userError('播放队列为空')
     if (rawQueue.length > SESSION_MAX_QUEUE) throw userError(`播放队列过长（最多 ${SESSION_MAX_QUEUE} 首）`)
     const items = []
+    const seenKeys = new Set()
     for (const raw of rawQueue) {
       if (!raw || typeof raw !== 'object') throw userError('播放队列包含无效项')
       const url = String(raw.url || '').trim()
       const parsed = parseHttpUrl(url)
-      if (!parsed) throw userError('曲目缺少有效的音频地址')
+      if (!parsed || url.length > 4096) throw userError('曲目缺少有效的音频地址')
       if (!hostAllowed(parsed, allowedHosts)) throw userError('音频地址不在媒体库主机白名单中', 'HOST_NOT_ALLOWED')
       const duration = Number(raw.duration)
       if (!Number.isFinite(duration) || duration <= 0) throw userError('曲目缺少有效时长')
@@ -1470,8 +1560,15 @@ export class SessionManager {
         totalDuration = endAt > startAt ? endAt : startAt + duration
       }
       if (endAt > startAt && endAt > totalDuration) totalDuration = endAt
+      let key = String(raw.key || `${url}|${items.length}`).slice(0, 260)
+      if (seenKeys.has(key)) {
+        let suffix = 2
+        while (seenKeys.has(`${key}#${suffix}`)) suffix += 1
+        key = `${key.slice(0, 250)}#${suffix}`
+      }
+      seenKeys.add(key)
       items.push({
-        key: String(raw.key || `${url}|${items.length}`).slice(0, 260),
+        key,
         title: String(raw.title || '').slice(0, 300),
         artist: String(raw.artist || '').slice(0, 300),
         url,

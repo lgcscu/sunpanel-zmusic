@@ -13,8 +13,6 @@ npm-debug.log*
 !.env.example
 .template-sync-info.json
 
-.preview
-
 # Bridge service runtime data
 bridge/data/
 bridge/bridge-data/

@@ -139,15 +139,13 @@ export class XiaomiClient {
     if (/^data:image\//i.test(qrSrc)) return qrSrc
     if (!/^https?:\/\//i.test(qrSrc)) return ''
     try {
-      const res = await request(qrSrc, {
-        headers: {
-          'User-Agent': this.userAgent,
-          Cookie: jar.header(),
-          Referer: 'https://account.xiaomi.com/',
-        },
-        binary: true,
-        timeoutMs: 10000,
-      })
+      const sameOrigin = new URL(qrSrc).hostname.toLowerCase() === new URL(this.accountBaseUrl).hostname.toLowerCase()
+      const headers = { 'User-Agent': this.userAgent }
+      if (sameOrigin) {
+        headers.Cookie = jar.header()
+        headers.Referer = 'https://account.xiaomi.com/'
+      }
+      const res = await request(qrSrc, { headers, binary: true, timeoutMs: 10000 })
       const type = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
       if (res.status !== 200 || !/^image\//.test(type) || !res.buffer?.length) return ''
       return `data:${type};base64,${res.buffer.toString('base64')}`
@@ -228,8 +226,10 @@ export class XiaomiClient {
     const target = appendQuery(location, { _userIdNeedEncrypt: 'true', clientSign })
     let followed
     try {
+      const authHosts = [new URL(this.accountBaseUrl).hostname, new URL(this.minaBaseUrl).hostname]
       followed = await requestWithRedirects(target, {
         headers: { 'User-Agent': this.userAgent, Cookie: cookie.join('; ') },
+        allowedHosts: authHosts,
       })
     } catch {
       return { ok: false, error: '换取 serviceToken 时网络失败' }
@@ -340,10 +340,24 @@ export class XiaomiClient {
     return Array.from(merged.values())
   }
 
+  _pruneQueues() {
+    const now = Date.now()
+    for (const [id, at] of this.lastRequestAt) {
+      if (now - at > 5 * 60 * 1000) this.lastRequestAt.delete(id)
+    }
+    if (this.queues.size > 16) {
+      for (const [id, rec] of this.queues) {
+        if (now - rec.idleAt > 5 * 60 * 1000) this.queues.delete(id)
+      }
+    }
+  }
+
   enqueue(deviceId, run) {
-    const prev = this.queues.get(deviceId) || Promise.resolve()
+    this._pruneQueues()
+    const key = String(deviceId || '')
+    const prev = this.queues.get(key)?.tail || Promise.resolve()
     const next = prev.then(run, run)
-    this.queues.set(deviceId, next.catch(() => undefined))
+    this.queues.set(key, { tail: next.catch(() => undefined), idleAt: Date.now() })
     return next
   }
 

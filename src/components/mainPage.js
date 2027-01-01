@@ -2083,6 +2083,8 @@ export class MainPage extends SunPanelPageElement {
               max=${duration || 1}
               step="1"
               .value=${this.playback.currentTime || 0}
+              ?disabled=${Boolean(this.playback.speakerMode) && !this._isAbs}
+              title=${Boolean(this.playback.speakerMode) && !this._isAbs ? '音箱播放音乐时进度条只读，可切歌' : ''}
               @input=${(event) => player.seek(Number(event.target.value))}
             />
             <span>${formatDuration(duration)}</span>

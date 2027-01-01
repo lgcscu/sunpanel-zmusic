@@ -58,8 +58,14 @@ test('歌单自动连播、循环回绕与播完位置归零兜底', async (t) =
   assert.ok(dev.endedCount >= 2, `假音箱播完次数应≥2，实际 ${dev.endedCount}`)
   const playCalls = app.cloud.stats.ubusCalls.filter((c) => c.method === 'player_play_url' && c.deviceId === 'dev-a')
   assert.ok(playCalls.length >= 3, `投流次数应≥3，实际 ${playCalls.length}`)
-  const fetches = app.cloud.stats.streamFetches.filter((f) => f.device === 'dev-a')
-  assert.ok(fetches.length >= 3 && fetches.every((f) => f.status === 200 && f.length === 16000))
+  const fetches = await waitFor(() => {
+    const list = app.cloud.stats.streamFetches.filter((f) => f.device === 'dev-a')
+    return list.length >= 3 ? list : null
+  }, { timeout: 3000, label: '三次完整拉流记录' })
+  assert.ok(
+    fetches.every((f) => f.status === 200 && f.length === 16000),
+    `拉流记录异常：${JSON.stringify(fetches)}`,
+  )
 })
 
 test('单曲循环：播完重投当前曲目', async (t) => {

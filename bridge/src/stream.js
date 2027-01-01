@@ -1,13 +1,18 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
-import { STREAM_TOKEN_TTL_MS } from './constants.js'
-import { atomicWriteJson, readJsonFile } from './store.js'
-import { hostAllowed, normalizeAllowedHosts, parseHttpUrl } from './guard.js'
+import {
+  STREAM_TOKEN_TTL_MS,
+  MAX_STREAM_ITEMS,
+  MAX_CONCURRENT_STREAMS,
+  UPSTREAM_IDLE_TIMEOUT_MS,
+  UPSTREAM_TOTAL_TIMEOUT_MS,
+} from './constants.js'
+import { atomicWriteJson, atomicWriteJsonAsync, readJsonFile } from './store.js'
+import { hostAllowed, normalizeAllowedHosts, parseHttpUrl, pinnedLookup } from './guard.js'
 import { networkErrorMessage, isTlsCertificateError } from './http.js'
 
 const ALLOWED_UPSTREAM_HEADERS = ['Authorization', 'Referer', 'User-Agent']
-const UPSTREAM_IDLE_TIMEOUT_MS = 120_000
 const FLUSH_INTERVAL_MS = 30_000
 
 function jsonError(res, status, message) {
@@ -36,8 +41,13 @@ export class StreamRegistry {
     this.file = store.streamsFile
     this.items = new Map()
     this.dirty = false
+    this._flushing = false
+    this._pendingFlush = false
+    this.activeStreams = 0
     this.onDone = null
     this.closed = false
+    this._agentHttp = new http.Agent({ keepAlive: true, maxSockets: MAX_CONCURRENT_STREAMS })
+    this._agentHttps = new https.Agent({ keepAlive: true, maxSockets: MAX_CONCURRENT_STREAMS })
     this._load()
     const interval = Number(options.flushIntervalMs) || FLUSH_INTERVAL_MS
     this.timer = setInterval(() => {
@@ -104,20 +114,38 @@ export class StreamRegistry {
   }
 
   flush() {
+    if (!this.dirty) return
     this.dirty = false
-    try {
-      atomicWriteJson(this.file, { items: Array.from(this.items.values()) })
-    } catch {
-      // 写入失败时保持 dirty 以便下次重试
-      this.dirty = true
+    if (this._flushing) {
+      this._pendingFlush = true
+      return
     }
+    this._flushing = true
+    atomicWriteJsonAsync(this.file, { items: Array.from(this.items.values()) })
+      .catch(() => { this.dirty = true })
+      .finally(() => {
+        this._flushing = false
+        if (this._pendingFlush || this.dirty) {
+          this._pendingFlush = false
+          this.flush()
+        }
+      })
   }
 
   close() {
     this.closed = true
     if (this.timer) clearInterval(this.timer)
     this.timer = null
-    if (this.dirty) this.flush()
+    if (this.dirty || this._flushing) {
+      try {
+        atomicWriteJson(this.file, { items: Array.from(this.items.values()) })
+        this.dirty = false
+      } catch {
+        // 关闭时写入失败不阻塞退出
+      }
+    }
+    this._agentHttp.destroy()
+    this._agentHttps.destroy()
   }
 
   sign(id) {
@@ -128,8 +156,18 @@ export class StreamRegistry {
    * 生成新的流地址令牌（签名只含 id，有效期保存在本地并滑动续期）
    * @returns {{ token: string, id: string, item: object }}
    */
+  _trimItems() {
+    if (this.items.size <= MAX_STREAM_ITEMS) return
+    const oldest = Array.from(this.items.entries())
+      .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0))
+    const remove = this.items.size - MAX_STREAM_ITEMS
+    for (let i = 0; i < remove; i += 1) this.items.delete(oldest[i][0])
+    this.dirty = true
+  }
+
   createEntry(url, headers = {}, options = {}) {
-    if (!parseHttpUrl(url)) throw new Error('音频地址无效')
+    if (!parseHttpUrl(url) || String(url).length > 4096) throw new Error('音频地址无效')
+    this._trimItems()
     const id = crypto.randomBytes(12).toString('base64url')
     const now = Date.now()
     const cleanHeaders = {}
@@ -163,6 +201,11 @@ export class StreamRegistry {
     this.dirty = true
     this.flush()
     return { token: `${id}.${this.sign(id)}`, id, item }
+  }
+
+  /** 云端投播失败时主动回收未使用的流令牌，避免长故障累积 */
+  remove(id) {
+    if (this.items.delete(String(id || ''))) this.dirty = true
   }
 
   /** 兼容旧调用：返回 token 字符串 */
@@ -219,27 +262,36 @@ export class StreamRegistry {
     }
   }
 
-  /** 打开上游连接并手动跟随重定向（每一跳都检查主机白名单，跨主机去掉 Authorization） */
-  _openUpstream(entry, target, { method = 'GET', headers = {}, hops = 0 } = {}) {
+  /** 打开上游连接并手动跟随重定向（每一跳校验白名单、固定解析 IP、跨主机去掉鉴权头） */
+  async _openUpstream(entry, target, { method = 'GET', headers = {}, hops = 0 } = {}) {
+    let parsed
+    try {
+      parsed = new URL(target)
+      this._validateTarget(entry, parsed)
+    } catch (err) {
+      throw err
+    }
+    const lookup = await pinnedLookup(parsed, entry.allowedHosts)
     return new Promise((resolve, reject) => {
-      let parsed
-      try {
-        parsed = new URL(target)
-        this._validateTarget(entry, parsed)
-      } catch (err) {
-        reject(err)
-        return
-      }
-      const transport = parsed.protocol === 'https:' ? https : http
+      const isHttps = parsed.protocol === 'https:'
+      const transport = isHttps ? https : http
       const req = transport.request(
         parsed,
         {
           method,
           headers: { 'User-Agent': 'Mozilla/5.0', ...headers },
           timeout: UPSTREAM_IDLE_TIMEOUT_MS,
+          lookup,
+          agent: isHttps ? this._agentHttps : this._agentHttp,
           ...(this._insecureFor(entry, parsed) ? { rejectUnauthorized: false } : {}),
         },
         (res) => {
+          const totalTimer = setTimeout(() => {
+            req.destroy(Object.assign(new Error('回源总时长超限'), { code: 'ETIMEDOUT' }))
+          }, UPSTREAM_TOTAL_TIMEOUT_MS)
+          totalTimer.unref?.()
+          res.on('close', () => clearTimeout(totalTimer))
+          req.on('close', () => clearTimeout(totalTimer))
           const status = res.statusCode || 0
           const location = res.headers.location
           if ([301, 302, 303, 307, 308].includes(status) && location) {
@@ -259,6 +311,7 @@ export class StreamRegistry {
             }
             const clean = { ...headers }
             delete clean.Authorization
+            delete clean.Cookie
             this._openUpstream(entry, next, { method, headers: clean, hops: hops + 1 }).then(resolve, reject)
             return
           }
@@ -298,6 +351,12 @@ export class StreamRegistry {
       jsonError(res, 403, '音频地址无效或已过期')
       return
     }
+    if (this.activeStreams >= MAX_CONCURRENT_STREAMS) {
+      jsonError(res, 503, '桥接并发流已达上限，请稍后重试')
+      return
+    }
+    this.activeStreams += 1
+    res.on('close', () => { this.activeStreams = Math.max(0, this.activeStreams - 1) })
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET'
     try {
       if (entry.slice) await this._proxySliced(req, res, entry, method)
@@ -536,10 +595,16 @@ export class StreamRegistry {
       if (buf.length > remaining) buf = buf.subarray(0, remaining)
       remaining -= buf.length
       if (remaining <= 0) {
-        if (!res.write(buf)) {
-          // 先结束响应，剩余的回调不再处理
+        // res.end 的回调在尾包真正 flush 后才触发，避免高码率/弱网下尾字节被截断
+        if (completed) return
+        completed = true
+        upRes.destroy()
+        upReq.destroy()
+        if (!res.writableEnded) {
+          res.end(buf, () => { if (coversToEnd) this._notifyDone(entry) })
+        } else if (coversToEnd) {
+          this._notifyDone(entry)
         }
-        finish(true)
         return
       }
       if (!res.write(buf)) upRes.pause()

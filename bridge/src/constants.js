@@ -30,6 +30,19 @@ export const SESSION_POLL_VERIFY_MS = 1000
 export const SESSION_BACKOFF_MS = [5000, 15000, 60000, 300000]
 export const SESSION_MAX_QUEUE = 500
 export const SESSION_CAST_GRACE_MS = 8000
+// 资源与风控上限
+export const MAX_STREAM_ITEMS = 500
+export const MAX_CONCURRENT_STREAMS = 96
+export const MAX_SESSION_BYTES = 256 * 1024
+export const MAX_SESSION_IDLE_MS = 24 * 60 * 60 * 1000
+export const MAX_ADVANCE_RETRIES = 3
+export const AUTH_CACHE_TTL_MS = 5 * 60 * 1000
+export const UPSTREAM_IDLE_TIMEOUT_MS = 120_000
+export const UPSTREAM_TOTAL_TIMEOUT_MS = 30 * 60 * 1000
+export const MAX_BODY_DRAIN_MS = 1000
+export const MAX_BODY_DRAIN_BYTES = 2 * 1024 * 1024
+// 旧版无盐 sha256 管理口令哈希的兼容截止日期（过期后必须升级为 scrypt）
+export const LEGACY_HASH_UPGRADE_DEADLINE = '2027-07-01'
 
 export const BRIDGE_FEATURES = ['session-v1', 'stream-v2']
 

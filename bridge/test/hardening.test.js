@@ -8,7 +8,8 @@ import path from 'node:path'
 import { Store } from '../src/store.js'
 import { StreamRegistry } from '../src/stream.js'
 import { hostAllowed, normalizeAllowedHosts } from '../src/guard.js'
-import { makeApp, musicTrack, sleep, waitFor } from './app-helper.js'
+import { requestWithRedirects } from '../src/http.js'
+import { ADMIN, makeApp, musicTrack, sleep, waitFor } from './app-helper.js'
 import { startMedia } from './fakes.js'
 
 const HOSTS = ['127.0.0.1']
@@ -650,4 +651,120 @@ test('投流异常：音箱未起播宽限重试后进入 error，手动播放�
     return s.position > 0.2 ? s : null
   }, { timeout: 2000, label: '恢复后位置推进' })
   assert.equal(dev.status, 1)
+})
+
+test('旧版降级接口契约：强制白名单、上游失败映射、秒单位状态与控制结果', async (t) => {
+  const app = await makeApp({ mediaFiles: { '/legacy.mp3': { size: 16000 } } })
+  t.after(async () => { await app.close(); app.cleanup() })
+  const url = app.media.url('/legacy.mp3')
+
+  // 未提供白名单必须 400，禁止空白名单回源任意内网
+  let res = await app.call('POST', '/api/play', { url })
+  assert.equal(res.status, 400, JSON.stringify(res.data))
+  res = await app.call('POST', '/api/play', { url: 'http://169.254.169.254/latest/meta-data/', allowedHosts: ['169.254.169.254'] })
+  assert.equal(res.status, 400, JSON.stringify(res.data))
+  res = await app.call('POST', '/api/play', { url, allowedHosts: ['nas.example.com'] })
+  assert.equal(res.status, 400, JSON.stringify(res.data))
+  res = await app.call('POST', '/api/play', { url: app.media.url('/missing.mp3'), allowedHosts: HOSTS })
+  assert.equal(res.status, 502, JSON.stringify(res.data))
+
+  res = await app.call('POST', '/api/play', { url, allowedHosts: HOSTS, deviceIds: ['dev-a'] })
+  assert.equal(res.status, 200, JSON.stringify(res.data))
+  assert.equal(res.data.ok, true)
+  assert.ok(Array.isArray(res.data.results) && res.data.results[0].ok === true)
+  assert.match(res.data.streamUrl, /\/api\/stream\?token=/)
+
+  res = await app.call('GET', '/api/status?deviceId=dev-a')
+  assert.equal(res.status, 200, JSON.stringify(res.data))
+  assert.equal(res.data.ok, true)
+  assert.ok([0, 1, 2].includes(res.data.status))
+  assert.ok(res.data.position < 10000, 'position 应为秒单位')
+
+  for (const path of ['/api/pause', '/api/resume', '/api/volume', '/api/stop']) {
+    const ctrl = await app.call('POST', path, { deviceIds: ['dev-a'], volume: 42 })
+    assert.equal(ctrl.status, 200, `${path}: ${JSON.stringify(ctrl.data)}`)
+    assert.ok(Array.isArray(ctrl.data.results) && ctrl.data.results.every((r) => typeof r.ok === 'boolean'))
+  }
+})
+
+test('安全加固：登录换票重定向拒绝外部主机、管理页 CSP 与非法 Host 拦截', async (t) => {
+  let hit = 0
+  const redirector = http.createServer((req, res) => {
+    hit += 1
+    res.writeHead(302, { Location: 'http://evil.example.com/steal' })
+    res.end()
+  })
+  await new Promise((r) => redirector.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise((r) => redirector.close(r)))
+  await assert.rejects(
+    requestWithRedirects(`http://127.0.0.1:${redirector.address().port}/start`, {
+      headers: { Cookie: 'passToken=secret' },
+      allowedHosts: ['127.0.0.1'],
+    }),
+    /重定向目标主机不在小米域名白名单内/,
+  )
+  assert.equal(hit, 1)
+
+  const app = await makeApp()
+  t.after(async () => { await app.close(); app.cleanup() })
+  const page = await fetch(`${app.base}/`)
+  assert.equal(page.status, 200)
+  assert.match(page.headers.get('content-security-policy') || '', /frame-ancestors 'none'/)
+  assert.equal(page.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer')
+
+  // 伪造 Host 头（含非法字符）时拒绝生成音箱拉流地址
+  const bad = await new Promise((resolve) => {
+    const body = JSON.stringify({ url: app.media.url('/x.mp3'), allowedHosts: HOSTS })
+    const req = http.request(`${app.base}/api/play`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ADMIN}`,
+        'X-Requested-With': 'zmusic-bridge',
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        Host: 'evil.com/path',
+      },
+    }, (res) => { res.resume(); resolve(res.statusCode) })
+    req.on('error', () => resolve(0))
+    req.end(body)
+  })
+  assert.ok([400, 403].includes(bad), `非法 Host 应被拒绝，实际 ${bad}`)
+})
+
+test('会话修复回归：重复 key 去重、定时分钟按剩余折算、用户命令撤销自动切歌重试', async (t) => {
+  const app = await makeApp({
+    mediaFiles: { '/a.mp3': { size: 16000 }, '/b.mp3': { size: 16000 } },
+    sessionOptions: { pollPlayingMs: 120, verifyCastMs: 50, fastPollMs: 60, backoffMs: [200, 400, 800, 1000] },
+  })
+  t.after(async () => { await app.close(); app.cleanup() })
+  const queue = [
+    musicTrack(app.media, '/a.mp3', { key: 'dup', duration: 2, title: 'A' }),
+    musicTrack(app.media, '/b.mp3', { key: 'dup', duration: 2, title: 'B' }),
+  ]
+  const started = await app.playSession({ deviceId: 'dev-a', queue, index: 1, mode: 'loop', allowedHosts: HOSTS })
+  assert.equal(started.status, 200, JSON.stringify(started.data))
+  assert.equal(started.data.snapshot.index, 1, '重复 key 不应把 index=1 跳回第一首')
+  const sess = app.api.sessions.getSession('dev-a')
+  assert.equal(new Set(sess.queue.map((q) => q.key)).size, 2, '队列 key 应去重')
+
+  const timer = await app.command({ deviceId: 'dev-a', action: 'setTimer', type: 'minutes', minutes: 30, remainingSec: 1200 })
+  assert.equal(timer.status, 200)
+  assert.ok(Math.abs(timer.data.snapshot.timer.minutes - 20) <= 0.2, 'minutes 应按剩余秒数折算')
+  await app.command({ deviceId: 'dev-a', action: 'clearTimer' })
+
+  // 自动切歌失败进入 connecting 后，用户暂停必须撤销挂起的重试定时器
+  app.cloud.stats.failPlay = true
+  const connecting = await waitFor(async () => {
+    const s = await app.getSession()
+    return s.state === 'connecting' && s.index === 0 ? s : null
+  }, { timeout: 6000, label: '切歌失败进入 connecting' })
+  assert.ok(connecting.error)
+  const pause = await app.command({ deviceId: 'dev-a', action: 'pause' })
+  assert.equal(pause.status, 200, JSON.stringify(pause.data))
+  assert.equal(app.api.sessions.getSession('dev-a')._advanceHandle, null, '用户暂停后不应残留自动切歌重试定时器')
+  app.cloud.stats.failPlay = false
+  const before = app.cloud.stats.ubusCalls.filter((c) => c.method === 'player_play_url').length
+  await sleep(900)
+  assert.equal(app.cloud.stats.ubusCalls.filter((c) => c.method === 'player_play_url').length, before, '暂停后旧重试定时器不得重新投流出声')
 })

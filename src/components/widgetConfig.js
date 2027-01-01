@@ -12,6 +12,7 @@ import {
 } from '../lib/subsonic.js';
 import * as player from '../lib/player.js';
 import { normalizeSpeaker, speakerDevices } from '../lib/speaker.js';
+import { isWeakSecretStorage } from '../lib/secret-store.js';
 import { absTestConnection } from '../lib/audiobookshelf.js';
 import { BRAND_ICON_CHOICES, BRAND_ICONS, LIBRARY_PRESETS, SLOT_BRAND, CARD_COLOR_SWATCHES } from '../lib/brand-icons.js';
 import {
@@ -727,6 +728,7 @@ export class WidgetConfig extends SunPanelPageElement {
         <br />
         本项目属于比较基础的个人自托管实现，参考了社区公开的小爱音箱 Docker 播放做法，仅供学习研究；
         不保证长期稳定性，也不保证不触发小米账号风控，建议使用小号尝试，风险自负。
+        ${isWeakSecretStorage() ? html`<br />当前为 HTTP 非安全上下文，凭证仅弱保护；建议用 HTTPS 访问 Sun-Panel 以启用 AES-GCM 加密。` : ''}
       </div>
       <div class="checks">
         <label class="check">
@@ -738,7 +740,7 @@ export class WidgetConfig extends SunPanelPageElement {
       <input type="text" placeholder="http://192.168.x.x:8099" .value=${s.bridgeUrl}
         @input=${(e) => this._updateSpeaker('bridgeUrl', e.target.value)} />
       <label class="sub-label">桥接服务管理口令</label>
-      <input type="password" placeholder="服务启动日志中打印的管理口令" .value=${s.bridgeToken}
+      <input type="password" placeholder="首次启动写入 data/first-admin-token.txt 的口令，或 ADMIN_TOKEN" .value=${s.bridgeToken}
         @input=${(e) => this._updateSpeaker('bridgeToken', e.target.value)} />
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
         <button type="button" @click=${() => this._loadSpeakerDevices(true)}>刷新音箱设备</button>

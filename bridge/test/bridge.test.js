@@ -45,7 +45,7 @@ test('签名流代理校验 HMAC、转发鉴权头与 Range', async () => {
   try {
     const { store } = makeStore()
     const api = createServer({ store })
-    const token = api.streams.create(`http://127.0.0.1:${audioPort}/song.mp3`, { Authorization: 'Bearer abc' })
+    const token = api.streams.create(`http://127.0.0.1:${audioPort}/song.mp3`, { Authorization: 'Bearer abc' }, { allowedHosts: ['127.0.0.1'] })
     await new Promise((r) => api.server.listen(0, '127.0.0.1', r))
     const port = api.server.address().port
     try {

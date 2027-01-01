@@ -64,13 +64,14 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PORT` | `8099` | 服务监听端口；修改后请同步调整端口映射与微应用中的桥接服务地址 |
-| `DATA_DIR` | `/data` | 配置与登录凭据目录（`state.json`、`xiaomi.json`、`sessions.json`、`streams.json`，权限 0600）；请务必挂载到持久卷 |
-| `ADMIN_TOKEN` | 首次启动随机生成并打印在日志中 | 管理口令，同时用于桥接管理页与微应用「小爱音箱投放」设置页；每次启动都会按该环境变量重置口令哈希（scrypt 存储） |
+| `DATA_DIR` | `/data` | 配置与登录凭据目录（`state.json`、`xiaomi.json`、`sessions.json`、`streams.json`、`first-admin-token.txt`，权限 0600）；`xiaomi.json` 使用 AES-256-GCM 加密；请务必挂载到持久卷 |
+| `ADMIN_TOKEN` | 首次启动随机生成并写入 `DATA_DIR/first-admin-token.txt` | 管理口令，同时用于桥接管理页与微应用「小爱音箱投放」设置页；不打印到 stdout/容器日志；读取后建议删除该文件；每次启动都会按该环境变量重置口令哈希（scrypt 存储） |
 | `ZMUSIC_STREAM_TTL_MS` | `21600000`（6 小时） | 音频流令牌的滑动过期时间（毫秒）；每次成功拉流会续期到从现在起该时长，用于长章节跨过初始过期时间继续播放 |
 | `ZMUSIC_ACCOUNT_BASE` | `https://account.xiaomi.com` | 小米账号服务地址（一般无需修改，仅测试/私有代理时使用） |
 | `ZMUSIC_MINA_BASE` | `https://api2.mina.mi.com` | 小爱云端指令服务地址（一般无需修改） |
 
-> 忘记管理口令：修改 `ADMIN_TOKEN` 后重启容器，或在日志中查看首次启动打印的随机口令。修改 `ADMIN_TOKEN` 后，微应用设置页里的「桥接服务管理口令」也要同步更新。
+> 忘记管理口令：修改 `ADMIN_TOKEN` 后重启容器，或读取挂载目录下 `first-admin-token.txt`。修改 `ADMIN_TOKEN` 后，微应用设置页里的「桥接服务管理口令」也要同步更新。
+> 安全建议：单账号只部署一个桥接实例；管理页旧版 `/api/play` 必须显式提供 `allowedHosts`，不得回源任意内网；跨网段时建议 HTTPS 或受信任内网访问。
 
 ### 数据卷与备份
 
@@ -152,13 +153,13 @@ docker run -d --name zmusic-bridge -p 8099:8099 \
 
 ```bash
 cd bridge
-npm test        # 24 个自动化用例：基础接口、会话引擎、安全加固、边界回归
+npm test        # 27 个自动化用例：基础接口、会话引擎、安全加固、边界回归
 npm run soak    # 稳定性长跑，默认 60 分钟；可用 SOAK_MINUTES=3 缩短冒烟
                 # 例：SOAK_MINUTES=60 SOAK_REPORT=./soak.json npm run soak
 npm start       # 默认监听 8099，数据目录 ./data
 ```
 
-长跑脚本使用内置的假媒体源与假小米云（`test/fakes.js`），循环执行音乐连播、暂停恢复、外部停止、有声书快进快退/跨章、长章节跨令牌 TTL 续期、三种定时、队列同步与模式、重启恢复、小米云报错窗口、第二台机型等场景，并检查堆内存增长、流注册表数量与会话文件体积。2.0.0 发布前实测 60 分钟：35 轮 / 385 个步骤全部通过，0 失败；堆内存 8.9MB → 20.7MB（峰值 21MB），活动句柄峰值 8，流令牌条目峰值 14，`sessions.json` 约 1.2KB、`streams.json` 约 3KB。
+长跑脚本使用内置的假媒体源与假小米云（`test/fakes.js`），循环执行音乐连播、暂停恢复、外部停止、有声书快进快退/跨章、长章节跨令牌 TTL 续期、三种定时、队列同步与模式、重启恢复、小米云报错窗口、第二台机型等场景，并检查堆内存增长、流注册表数量与会话文件体积。2.0.0 发布前实测 60 分钟：36 轮 / 396 个步骤全部通过，0 失败；堆内存 9.1MB → 18MB（峰值 21.3MB），活动句柄峰值 10，流令牌条目峰值 14，`sessions.json` 约 1.2KB、`streams.json` 约 3KB。
 
 ---
 
@@ -168,7 +169,8 @@ npm start       # 默认监听 8099，数据目录 ./data
 - 管理口令使用 scrypt 加盐哈希存储（兼容旧版 SHA-256 并在校验通过后自动升级）；同一来源 IP 连续 10 次口令错误会被锁定 5 分钟，管理接口与流接口按来源 IP 限流（600 次/分钟）；
 - 所有 `/api/session/play` 队列项都会校验：地址必须为 http/https、主机必须在 `allowedHosts` 白名单内、时长大于 0、队列不超过 500 项；请求体上限 512KB（其余接口 64KB）；
 - `xiaomi` 客户端：同一设备云端指令串行并保持最小间隔（默认 380ms + 最高 120ms 抖动），serviceToken 剩余不足 3 小时主动续期，云端返回 401 时强制刷新令牌并重试一次，刷新失败进入 60 秒冷却不重复请求；
-- 服务只接受私网 IP 来源访问，启动日志不会打印任何账号密码或 Token；
+- 服务只接受私网 IP 来源访问（排除 169.254.* 链路本地），启动日志不会打印任何账号密码或 Token，首次随机管理口令只写入 `0600` 文件；`xiaomi.json` 使用 `state.secret` 派生的 AES-256-GCM 加密落盘；
+- 管理口令校验使用异步 scrypt + 5 分钟短期缓存（避免阻塞事件循环）；回源与登录换票均固定解析 IP、逐跳校验主机白名单、跨主机剥离 `Cookie`/`Authorization`；并发流上限 96、全局连接上限 256；管理页带 CSP / nosniff / no-referrer 安全响应头；
 - 本服务不连接除小米官方接口与你自己填写的媒体库地址以外的任何第三方服务。
 
 ### 常见问题

@@ -27,6 +27,48 @@ function bridgeBase(speaker) {
   return normalizeSpeaker(speaker).bridgeUrl;
 }
 
+const BLOCKED_BRIDGE_HOSTS = new Set(['169.254.169.254', '169.254.170.2', '100.100.100.200', 'metadata.google.internal']);
+let bridgeAllowedHosts = [];
+
+/** 由应用启动时注入网络白名单（ZMUSIC_HOSTS / networkDomains），用于限制管理口令外发范围 */
+export function setBridgeAllowedHosts(hosts) {
+  bridgeAllowedHosts = Array.isArray(hosts)
+    ? hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().toLowerCase().split(':')[0])
+    : [];
+}
+
+function isPrivateBridgeHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') return true;
+  const v4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  return /^f[cd][0-9a-f]{2}:/i.test(h);
+}
+
+/** 发送管理口令前校验目标：拒绝元数据地址、公网明文 HTTP、非白名单主机 */
+export function validateBridgeTarget(speaker) {
+  const s = normalizeSpeaker(speaker);
+  let u;
+  try {
+    u = new URL(s.bridgeUrl);
+  } catch {
+    throw new Error('桥接服务地址无效');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('桥接服务地址仅支持 http/https');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || BLOCKED_BRIDGE_HOSTS.has(host)) throw new Error('桥接服务地址被安全策略拦截');
+  if (bridgeAllowedHosts.length && !bridgeAllowedHosts.includes(host)) {
+    throw new Error('桥接服务主机不在应用网络白名单中，请检查 ZMUSIC_HOSTS 配置');
+  }
+  if (u.protocol === 'http:' && !isPrivateBridgeHost(host)) {
+    throw new Error('管理口令不允许通过公网明文 HTTP 发送，请使用 HTTPS 或内网桥接地址');
+  }
+  return u;
+}
+
 function unwrap(payload) {
   let body = payload;
   if (body && typeof body === 'object' && body.data !== undefined && !('ok' in body)) body = body.data;
@@ -47,6 +89,7 @@ export async function speakerCall(api, speaker, path, options = {}) {
   const s = normalizeSpeaker(speaker);
   if (!/^https?:\/\//i.test(s.bridgeUrl)) throw new Error('请先填写小爱音箱桥接服务地址');
   if (!s.bridgeToken) throw new Error('请先填写桥接服务管理口令');
+  validateBridgeTarget(s);
   const headers = {
     Accept: 'application/json',
     Authorization: `Bearer ${s.bridgeToken}`,
@@ -148,6 +191,7 @@ export async function speakerPlaySong(api, speaker, payload, deviceId = '') {
       title: payload.title || '',
       artist: payload.artist || '',
       audioId: payload.audioId || '',
+      allowedHosts: allowedHostsForConfig(null, [payload.url]),
       ...(deviceId ? { deviceIds: [deviceId] } : {}),
     },
   });

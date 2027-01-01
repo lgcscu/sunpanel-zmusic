@@ -9,10 +9,10 @@
 | 请求 | 结果 |
 | --- | --- |
 | `GET /ping` | 200 `{"success":true}` |
-| `GET /api/me`（Bearer） | 200，含 `mediaProgress`(38)、`bookmarks` |
-| `GET /api/libraries`（Bearer） | 200，2 个库 |
-| `GET /api/libraries/:id/items?limit=2&minified=1` | 200，453 本；`media.metadata` 含 title / authorName / narratorName |
-| `GET /api/items/:id?expanded=1` | 200（932KB），`media.chapters[]`(357) 与 `media.tracks[]`(357) 一一对应 |
+| `GET /api/me`（Bearer） | 200，含 `mediaProgress`、`bookmarks` |
+| `GET /api/libraries`（Bearer） | 200，多个媒体库 |
+| `GET /api/libraries/:id/items?limit=2&minified=1` | 200，数百本图书；`media.metadata` 含 title / authorName / narratorName |
+| `GET /api/items/:id?expanded=1` | 200，`media.chapters[]` 与 `media.tracks[]` 一一对应（数百条） |
 | `GET /api/items/:id/cover?width=400` | 200 `image/webp` |
 | `GET /api/items/:id/file/:ino` + Range | 206 `audio/mp4`，支持拖动进度 |
 | `GET /api/me/progress/:id` | 200，含 `currentTime`（整本书绝对秒数） |
@@ -75,11 +75,11 @@
 | 乐库标签 | 最近添加 / 专辑 / 歌手 / 歌单 / 搜索 | 继续收听 / 全部书籍 / 系列书籍 / 收藏 / 搜索 |
 | 播放栏 | 随便听听 + 播放模式 | 隐藏两者，显示书名 + 章节 · 作者 · 演播者 |
 
-## 四、测试页验证
+## 四、验证方式
 
-测试页 `?scenario=abs` 提供完整的本地 ABS mock（`/abs/api/*`），可离线验证：书籍/章节/封面/音频（WAV + Range）、进度上报、书签增删、章节跳转、系列与收藏、配置窗测试连接、连接区折叠与布局。
-
-真实服务连通性由上面的真机 HTTP 探测验证；测试页不写入真实 API Token，也不访问 NAS。
+- 真实服务连通性：由第一节的 HTTP 探测验证（`/ping`、`/api/me`、媒体库、书籍详情、封面、Range 音频、进度与书签端点）。
+- 微应用端：书籍列表 / 系列 / 收藏 / 搜索、章节播放与跨章、±15–90 秒快进快退、进度拖动与上报、书签收藏均在 v2.0.0 人工回归中逐项验证通过。
+- 桥接端：会话引擎（投放、连播、暂停恢复、切章、定时、重启恢复）由 `bridge/test/session.test.js` 等自动化用例与 `npm run soak` 长跑覆盖。
 
 ## 五、已知限制
 
