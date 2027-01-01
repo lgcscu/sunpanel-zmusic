@@ -40,13 +40,18 @@ import {
 import { parseStructuredLyrics, parseLegacyLyrics, normalizeLyricsLines } from './lyrics.js';
 import { MODES, nextMode } from './playback-ui.js';
 import {
+  allowedHostsForConfig,
   hasSpeakerBridge,
   normalizeSpeaker,
   songToSpeakerPayload,
+  songToSpeakerQueueItem,
   speakerControl,
   speakerDevices,
   speakerPlaySong,
   speakerSelectDevices,
+  speakerSessionCommand,
+  speakerSessionGet,
+  speakerSessionPlay,
   speakerStatus,
 } from './speaker.js';
 
@@ -85,6 +90,10 @@ const initialState = {
   speakerDevices: [],
   speakerDeviceId: '',
   speakerStatus: '',
+  /** 桥接服务是否支持会话引擎（null 未知 / true / false 仅旧版接口） */
+  speakerSessionSupported: null,
+  /** 桥接服务上报的非致命告警（如小米云暂时不可用） */
+  speakerWarning: '',
 };
 
 function emptyTimer() {
@@ -148,6 +157,12 @@ let speakerPlayPending = false;
 /** 最近一次音箱状态同步：位置锚点（秒）与同步时刻，用于两次轮询之间按本地时钟平滑推算进度 */
 let speakerSyncPos = 0;
 let speakerSyncAt = 0;
+/** 正在轮询桥接状态：避免慢请求叠加 */
+let speakerPolling = false;
+/** 最近一次由音箱链路写入的 error 文案：仅用于在告警解除时精确清除，不误删本机播放错误 */
+let speakerLastError = '';
+/** 音箱音量指令防抖：拖动音量条时合并为一次下发，避免刷爆桥接队列 */
+let speakerVolumeTimer = null;
 
 /* 歌词缓存与能力探测 */
 const lyricsCache = new Map();
@@ -209,10 +224,15 @@ function timerTick() {
   emit();
 }
 
-/** 定时到点：暂停播放并清除定时 */
+/** 定时到点：暂停播放并清除定时（音箱模式由桥接执行暂停，这里只清理本地显示状态） */
 function fireTimer() {
   stopTimerTick();
   state.timer = emptyTimer();
+  if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    persist();
+    emit();
+    return;
+  }
   if (isAbs()) reportAbsProgress(true);
   if (audio) {
     try {
@@ -927,6 +947,18 @@ function speakerConfig() {
   return normalizeSpeaker(state.config?.speaker);
 }
 
+/** 记录/清除由音箱链路写入的错误：只清自己写的那一条，不误删本机播放错误 */
+function setSpeakerError(message = '') {
+  const next = String(message || '');
+  const prev = speakerLastError;
+  speakerLastError = next;
+  if (next) {
+    state.error = next;
+    return;
+  }
+  if (prev && state.error === prev) state.error = '';
+}
+
 function stopSpeakerWatch() {
   if (speakerWatchTimer != null) {
     api?.timer?.clearInterval?.(speakerWatchTimer);
@@ -937,6 +969,7 @@ function stopSpeakerWatch() {
     speakerTickTimer = null;
   }
   speakerFailCount = 0;
+  speakerPolling = false;
 }
 
 function normalizeSpeakerPosition(value) {
@@ -944,7 +977,7 @@ function normalizeSpeakerPosition(value) {
   return n > 10000 ? n / 1000 : n;
 }
 
-/** 音箱模式下的实时播放位置：末次状态同步位置 + 播放中经过的本地时间，避免 3 秒轮询间歌词静止 */
+/** 音箱模式下的实时播放位置：末次状态同步位置 + 播放中经过的本地时间，避免轮询间歌词静止 */
 function speakerPositionNow() {
   const base = Math.max(0, Number(speakerSyncPos) || 0);
   const elapsed = state.playing && speakerSyncAt ? Math.max(0, (Date.now() - speakerSyncAt) / 1000) : 0;
@@ -953,15 +986,154 @@ function speakerPositionNow() {
   return duration > 0 ? Math.min(pos, duration) : pos;
 }
 
+/** 本地定时状态 → 会话接口的 timer 入参 */
+function timerToSessionPayload(timer) {
+  if (!timer || !timer.active) return null;
+  if (timer.type === 'tracks') {
+    return {
+      active: true,
+      type: 'tracks',
+      tracksLeft: Math.max(1, Math.round(Number(timer.tracksLeft) || 0)),
+      tracksTotal: Math.max(1, Math.round(Number(timer.tracksTotal) || Number(timer.tracksLeft) || 0)),
+    };
+  }
+  const remainingSec = Math.max(1, Math.round((Number(timer.endsAt) - Date.now()) / 1000));
+  return {
+    active: true,
+    type: timer.type,
+    minutes: Number(timer.minutes) || 0,
+    clock: String(timer.clock || ''),
+    remainingSec,
+  };
+}
+
+/**
+ * 应用桥接会话快照（/api/session/play、/api/session/command、轮询共用）。
+ * 会话的连播/自动切歌/定时/暂停全部由桥接驱动，微应用只负责把快照映射为界面状态。
+ */
+function applySpeakerSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  const prevIndex = state.index;
+  const prevTimerKey = timerKeyOf(state.timer);
+  const prevVolume = state.volume;
+  const stateName = ['idle', 'playing', 'connecting', 'paused', 'interrupted', 'error'].includes(snap.state)
+    ? snap.state
+    : 'idle';
+  if (snap.deviceId) state.speakerDeviceId = String(snap.deviceId);
+  state.speakerStatus = stateName;
+
+  // 曲目对齐：桥接自动切歌后以 trackKey 为准，找不到再退回 index
+  const queue = state.queue;
+  let index = Number.isInteger(snap.index) ? snap.index : state.index;
+  const trackKey = String(snap.trackKey || '');
+  if (trackKey && queue.length) {
+    const byKey = queue.findIndex((item) => songKey(item) === trackKey);
+    if (byKey >= 0) index = byKey;
+  }
+  if (index >= 0 && index < queue.length && index !== prevIndex) {
+    if (isAbs()) reportAbsProgress(true);
+    state.index = index;
+  }
+  const pos = Math.max(0, Number(snap.position) || 0);
+  state.currentTime = pos;
+  speakerSyncPos = pos;
+  speakerSyncAt = Date.now();
+  const dur = Number(snap.duration) || 0;
+  state.duration = dur > 0 ? dur : (Number(currentSong()?.duration) || 0);
+  state.playing = stateName === 'playing';
+  if (snap.volume !== undefined && Number(snap.volume) >= 0) {
+    state.volume = Math.max(0, Math.min(1, Number(snap.volume) / 100));
+  }
+  state.speakerWarning = String(snap.warning || '');
+
+  // 错误提示：会话报错优先；桥接重启恢复的 interrupted 给出明确的续播提示
+  if (snap.error) setSpeakerError(String(snap.error));
+  else if (stateName === 'interrupted') {
+    setSpeakerError(`播放已中断，点播放从 ${formatDuration(pos)} 继续`);
+  } else setSpeakerError('');
+
+  // 定时同步：桥接到点会自动清空 timer 并暂停
+  if (snap.timer && snap.timer.active) {
+    const t = snap.timer;
+    const now = Date.now();
+    if (t.type === 'tracks') {
+      const left = Math.max(1, Math.round(Number(t.tracksLeft) || 0));
+      state.timer = {
+        ...emptyTimer(),
+        active: true,
+        type: 'tracks',
+        tracksLeft: left,
+        tracksTotal: Math.max(left, Math.round(Number(t.tracksTotal) || left)),
+      };
+    } else {
+      const endsAt = Number(t.remainingSec) > 0
+        ? now + Number(t.remainingSec) * 1000
+        : (Number(t.endsAt) || 0);
+      if (endsAt > now) {
+        state.timer = {
+          ...emptyTimer(),
+          active: true,
+          type: t.type === 'clock' ? 'clock' : 'minutes',
+          endsAt,
+          minutes: Number(t.minutes) || 0,
+          clock: String(t.clock || ''),
+        };
+      } else {
+        state.timer = emptyTimer();
+      }
+    }
+  } else if (state.timer.active) {
+    state.timer = emptyTimer();
+  }
+  ensureTimerTick();
+
+  if (index !== prevIndex || timerKeyOf(state.timer) !== prevTimerKey || state.volume !== prevVolume) {
+    persist();
+  }
+  emit();
+  if (isAbs()) reportAbsProgress();
+}
+
+function timerKeyOf(timer) {
+  if (!timer || !timer.active) return '';
+  if (timer.type === 'tracks') return `tracks:${timer.tracksLeft}/${timer.tracksTotal}`;
+  return `${timer.type}:${Math.round((Number(timer.endsAt) || 0) / 1000)}:${timer.minutes || 0}:${timer.clock || ''}`;
+}
+
 function startSpeakerWatch() {
   stopSpeakerWatch();
   if (!api?.timer?.setInterval || !state.speakerMode) return;
+  const sessionMode = state.speakerSessionSupported === true;
   speakerWatchTimer = api.timer.setInterval(async () => {
     if (!state.speakerMode || !api || !hasSpeakerBridge(speakerConfig())) {
       stopSpeakerWatch();
       return;
     }
+    if (speakerPolling) return;
+    speakerPolling = true;
     try {
+      if (sessionMode) {
+        // 会话模式：桥接负责连播/切歌/定时，这里只同步快照
+        const deviceId = state.speakerDeviceId;
+        if (!deviceId) return;
+        const res = await speakerSessionGet(api, speakerConfig(), deviceId);
+        const snap = res?.snapshot;
+        if (!snap) {
+          // 桥接已无此设备的会话（服务端被清理）：退出音箱模式等待重新投放
+          stopSpeakerWatch();
+          state.speakerMode = false;
+          state.speakerStatus = '';
+          state.speakerDeviceId = '';
+          state.playing = false;
+          state.speakerWarning = '';
+          setSpeakerError('音箱会话已结束，请重新点击 MI 图标投放');
+          emit();
+          return;
+        }
+        speakerFailCount = 0;
+        applySpeakerSnapshot(snap);
+        return;
+      }
       const info = await speakerStatus(api, speakerConfig(), state.speakerDeviceId);
       speakerFailCount = 0;
       const pos = normalizeSpeakerPosition(info.position);
@@ -974,7 +1146,7 @@ function startSpeakerWatch() {
       speakerSyncPos = state.currentTime;
       speakerSyncAt = Date.now();
       if (info.volume >= 0) state.volume = Math.max(0, Math.min(1, info.volume / 100));
-      if (state.error && status === 1) state.error = '';
+      if (status === 1) setSpeakerError('');
       if (isAbs()) reportAbsProgress();
       emit();
       if (speakerWasPlaying && status === 0 && state.duration > 0 && pos >= state.duration * 0.85) {
@@ -988,12 +1160,14 @@ function startSpeakerWatch() {
       if (speakerFailCount >= 6) {
         stopSpeakerWatch();
         state.speakerStatus = 'error';
-        state.error = `音箱状态查询失败：${err?.message || '请检查桥接服务'}`;
+        setSpeakerError(`音箱状态查询失败：${err?.message || '请检查桥接服务'}`);
         emit();
       }
+    } finally {
+      speakerPolling = false;
     }
-  }, 3000);
-  // 桥接状态每 3 秒才轮询一次：本地每秒按锚点推进 state.currentTime 并广播，
+  }, sessionMode ? 1500 : 3000);
+  // 桥接状态每 1.5/3 秒才轮询一次：本地每秒按锚点推进 state.currentTime 并广播，
   // 让歌词当前行、进度条和逐字填色在两次轮询之间也能连续前进
   if (api?.timer?.setInterval) {
     speakerTickTimer = api.timer.setInterval(() => {
@@ -1016,7 +1190,141 @@ function clearLocalAudioSource() {
   }
 }
 
-async function playOnSpeaker(song, deviceId = '') {
+function isSessionUnsupportedError(err) {
+  const msg = String(err?.message || '');
+  // 桥接返回 404 时为「未找到接口」，说明是未升级的旧版桥接，降级走单曲接口
+  return /未找到接口|接口不存在|不支持会话/.test(msg);
+}
+
+/** 解析投放目标设备：显式指定 > 设置默认 > 桥接已勾选的设备 > 设备清单第一台 */
+async function resolveSpeakerDeviceId(preferred = '') {
+  const cfg = speakerConfig();
+  const explicit = String(preferred || cfg.deviceId || state.speakerDeviceId || '').trim();
+  if (explicit) return explicit;
+  const res = await speakerDevices(api, cfg, true);
+  state.speakerDevices = res.devices;
+  if (!res.devices.length) {
+    throw new Error('桥接服务尚未发现音箱，请先在桥接服务页面扫码登录米家并勾选设备');
+  }
+  const fallback = String(res.selectedDeviceIds?.[0] || res.devices[0].id || '');
+  if (!fallback) throw new Error('未选择音箱设备，请先在设置页选择音箱');
+  return fallback;
+}
+
+/** 发送会话命令并同步快照；会话可能因桥接重启/清理而失效 */
+async function speakerCommand(action, extra = {}) {
+  const cfg = speakerConfig();
+  if (!api || !hasSpeakerBridge(cfg)) throw new Error('请先在设置页填写桥接服务地址与管理口令');
+  if (state.speakerSessionSupported !== true) throw new Error('当前桥接服务不支持会话控制，请升级桥接服务');
+  const deviceId = state.speakerDeviceId || cfg.deviceId;
+  if (!deviceId) throw new Error('尚未选择投放的小爱音箱');
+  const res = await speakerSessionCommand(api, cfg, deviceId, action, extra);
+  const snap = res?.snapshot;
+  if (snap) applySpeakerSnapshot(snap);
+  else emit();
+  return snap;
+}
+
+/** 队列变动后把最新队列同步给桥接会话（去重/追加/移出都保持一致） */
+function syncQueueToSpeaker() {
+  if (!(state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId)) return;
+  if (!api || !hasSpeakerBridge(speakerConfig())) return;
+  if (!state.queue.length) return;
+  const items = state.queue.map((item, i) => songToSpeakerQueueItem(item, state.config, i));
+  if (items.some((it) => !it)) return;
+  const hosts = allowedHostsForConfig(state.config, items.map((it) => it.url));
+  if (!hosts.length) return;
+  speakerSessionCommand(api, speakerConfig(), state.speakerDeviceId, 'setQueue', {
+    queue: items,
+    index: Math.max(0, Math.min(state.index, items.length - 1)),
+    allowedHosts: hosts,
+  })
+    .then((res) => {
+      if (res?.snapshot) applySpeakerSnapshot(res.snapshot);
+    })
+    .catch(() => {
+      // 会话已结束时静默忽略
+    });
+}
+
+/** 音箱会话中队列被清空：停掉桥接会话并退出音箱模式 */
+function stopSpeakerForEmptyQueue() {
+  if (!(state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId)) return;
+  if (api && hasSpeakerBridge(speakerConfig())) {
+    speakerSessionCommand(api, speakerConfig(), state.speakerDeviceId, 'stop').catch(() => {});
+  }
+  stopSpeakerWatch();
+  speakerWasPlaying = false;
+  state.speakerMode = false;
+  state.speakerStatus = '';
+  state.speakerDeviceId = '';
+  state.speakerWarning = '';
+  setSpeakerError('');
+}
+
+/** 页面刷新/重进后接管桥接服务上仍存在的会话，不重新投流 */
+async function adoptExistingSpeakerSession(deviceId) {
+  if (!api || !hasSpeakerBridge(speakerConfig()) || state.speakerSessionSupported === false) return false;
+  try {
+    const res = await speakerSessionGet(api, speakerConfig(), deviceId);
+    const snap = res?.snapshot;
+    if (!snap || !snap.trackKey || snap.state === 'idle') return false;
+    if (Number(snap.queueLength) !== state.queue.length) return false;
+    const idx = state.queue.findIndex((item) => songKey(item) === String(snap.trackKey));
+    if (idx < 0) return false;
+    state.speakerSessionSupported = true;
+    state.speakerMode = true;
+    state.speakerDeviceId = snap.deviceId || deviceId;
+    clearLocalAudioSource();
+    setSpeakerError('');
+    applySpeakerSnapshot(snap);
+    startSpeakerWatch();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 新开会话：（重新）把整条队列交给桥接服务，由桥接负责连播/切歌/定时 */
+async function startSpeakerSession(song, deviceId = '', options = {}) {
+  const queue = state.queue.length ? state.queue : [song];
+  const items = queue.map((item, i) => songToSpeakerQueueItem(item, state.config, i));
+  if (!items.length || items.some((it) => !it)) {
+    throw new Error('播放队列中有曲目缺少可用音频地址或时长，无法投放到音箱');
+  }
+  const effectiveDevice = await resolveSpeakerDeviceId(deviceId || state.speakerDeviceId);
+  const startAt = options.startAt !== undefined
+    ? Math.max(0, Number(options.startAt) || 0)
+    : Math.max(0, Number(pendingStartAt) || 0);
+  pendingStartAt = 0;
+  const hosts = allowedHostsForConfig(state.config, items.map((it) => it.url));
+  if (!hosts.length) throw new Error('媒体库地址无效，无法确定音箱回源主机白名单');
+  const body = {
+    deviceId: effectiveDevice,
+    queue: items,
+    index: Math.max(0, Math.min(state.index, items.length - 1)),
+    mode: state.mode,
+    startAt,
+    allowedHosts: hosts,
+    volume: Math.round((Number(state.volume) || 0) * 100),
+  };
+  const timer = timerToSessionPayload(state.timer);
+  if (timer) body.timer = timer;
+  const res = await speakerSessionPlay(api, speakerConfig(), body);
+  const snap = res?.snapshot;
+  if (!snap) throw new Error('桥接服务未返回播放会话状态');
+  state.speakerSessionSupported = true;
+  state.speakerMode = true;
+  state.speakerDeviceId = snap.deviceId || effectiveDevice;
+  state.speakerWarning = '';
+  setSpeakerError('');
+  applySpeakerSnapshot(snap);
+  startSpeakerWatch();
+  if (isAbs()) reportAbsProgress();
+  return true;
+}
+
+async function playOnSpeaker(song, deviceId = '', options = {}) {
   if (!song || speakerPlayPending) return;
   if (!api || !hasSpeakerBridge(speakerConfig())) {
     state.error = '请先在小爱音箱设置中填写桥接服务地址与管理口令';
@@ -1034,16 +1342,28 @@ async function playOnSpeaker(song, deviceId = '') {
   state.speakerStatus = 'connecting';
   emit();
   try {
-    const res = await speakerPlaySong(api, speakerConfig(), payload, deviceId || speakerConfig().deviceId);
+    const cfg = speakerConfig();
+    // 优先走会话引擎（桥接 2.0+ 的 /api/session/play）
+    if (state.speakerSessionSupported !== false) {
+      try {
+        await startSpeakerSession(song, deviceId, options);
+        return;
+      } catch (err) {
+        if (!isSessionUnsupportedError(err)) throw err;
+        // 旧版桥接：降级到单曲接口 /api/play
+        state.speakerSessionSupported = false;
+      }
+    }
+    const res = await speakerPlaySong(api, cfg, payload, deviceId || cfg.deviceId);
     if (!res?.ok) throw new Error(res?.error || '音箱未受理播放指令');
     const first = Array.isArray(res.results) ? res.results.find((r) => r.ok) : null;
     state.speakerMode = true;
-    state.speakerDeviceId = first?.deviceId || deviceId || speakerConfig().deviceId;
+    state.speakerDeviceId = first?.deviceId || deviceId || cfg.deviceId;
     state.speakerStatus = 'playing';
     state.playing = true;
     state.currentTime = 0;
     state.duration = Number(song.duration) || 0;
-    state.error = '';
+    setSpeakerError('');
     speakerWasPlaying = true;
     speakerSyncPos = 0;
     speakerSyncAt = Date.now();
@@ -1054,7 +1374,7 @@ async function playOnSpeaker(song, deviceId = '') {
     state.speakerMode = false;
     state.speakerStatus = 'error';
     const msg = String(err?.message || '投放到音箱失败');
-    state.error = msg.includes('登录') ? '音箱桥接服务登录态失效，请在桥接服务页面重新扫码' : msg;
+    setSpeakerError(msg.includes('登录') ? '音箱桥接服务登录态失效，请在桥接服务页面重新扫码' : msg);
     emit();
     if (currentSong()?.id === song.id) playCurrentLocal();
   } finally {
@@ -1092,8 +1412,9 @@ export async function enableSpeakerOutput() {
     emit();
     return false;
   }
+  let res;
   try {
-    const res = await speakerDevices(api, speakerConfig(), true);
+    res = await speakerDevices(api, speakerConfig(), true);
     state.speakerDevices = res.devices;
     emit();
     if (!res.devices.length) {
@@ -1106,17 +1427,34 @@ export async function enableSpeakerOutput() {
     emit();
     return false;
   }
-  await playOnSpeaker(song);
+  const cfg = speakerConfig();
+  const targetId = cfg.deviceId
+    || String(res.selectedDeviceIds?.[0] || res.devices[0]?.id || '');
+  if (!targetId) {
+    state.error = '未选择音箱设备，请先在设置页选择音箱';
+    emit();
+    return false;
+  }
+  // 页面刷新/重进后桥接仍持有该设备的会话：直接接管显示，不重新投流
+  if (await adoptExistingSpeakerSession(targetId)) return true;
+  // 本机正在播放/暂停在某处：投放到音箱时从当前位置续播，而不是从头开始
+  const localPos = Math.max(0, Number(state.currentTime) || 0);
+  const options = state.playing || localPos > 0.5 ? { startAt: localPos } : {};
+  await playOnSpeaker(song, targetId, options);
   return state.speakerMode;
 }
 
 export async function disableSpeakerOutput() {
+  const cfg = speakerConfig();
+  const deviceId = state.speakerDeviceId;
+  const sessionMode = state.speakerSessionSupported === true && Boolean(deviceId);
+  const resumeAt = Math.max(0, Number(state.currentTime) || 0);
   stopSpeakerWatch();
   speakerWasPlaying = false;
-  const cfg = speakerConfig();
   if (api && hasSpeakerBridge(cfg)) {
     try {
-      await speakerControl(api, cfg, 'stop', { deviceId: state.speakerDeviceId });
+      if (sessionMode) await speakerSessionCommand(api, cfg, deviceId, 'stop');
+      else await speakerControl(api, cfg, 'stop', { deviceId });
     } catch {
       // 停止失败不阻塞切回本机
     }
@@ -1124,9 +1462,21 @@ export async function disableSpeakerOutput() {
   state.speakerMode = false;
   state.speakerStatus = '';
   state.speakerDeviceId = '';
+  state.speakerWarning = '';
   state.playing = false;
+  setSpeakerError('');
+  // 桥接 stop 会一并清掉会话定时，本地显示同步清空
+  if (state.timer.active) {
+    state.timer = emptyTimer();
+    stopTimerTick();
+  }
+  persist();
   emit();
-  if (currentSong()) playCurrentLocal();
+  if (currentSong()) {
+    // 切回本机时从音箱的当前位置继续，避免重新从头播放
+    pendingStartAt = resumeAt;
+    playCurrentLocal();
+  }
 }
 
 export async function selectSpeakerDevice(deviceId) {
@@ -1142,10 +1492,24 @@ export async function selectSpeakerDevice(deviceId) {
       return false;
     }
   }
+  const prevDevice = state.speakerDeviceId;
+  const wasSpeaker = state.speakerMode;
+  const resumeAt = Math.max(0, Number(state.currentTime) || speakerSyncPos || 0);
   if (state.config) state.config.speaker = cfg;
   state.speakerDeviceId = id;
+  if (wasSpeaker && prevDevice && prevDevice !== id
+    && state.speakerSessionSupported === true && api && hasSpeakerBridge(cfg)) {
+    // 旧设备会话停止，避免两台音箱同时出声
+    try {
+      await speakerSessionCommand(api, cfg, prevDevice, 'stop');
+    } catch {
+      // 忽略旧设备停止失败
+    }
+  }
   emit();
-  if (state.speakerMode && currentSong()) await playOnSpeaker(currentSong(), id);
+  if (wasSpeaker && currentSong()) {
+    await playOnSpeaker(currentSong(), id, { startAt: resumeAt });
+  }
   return true;
 }
 
@@ -1155,6 +1519,8 @@ export function getSpeakerState() {
     devices: state.speakerDevices,
     deviceId: state.speakerDeviceId,
     status: state.speakerStatus,
+    sessionSupported: state.speakerSessionSupported === true,
+    warning: state.speakerWarning,
     configured: hasSpeakerBridge(speakerConfig()),
   };
 }
@@ -1560,11 +1926,25 @@ export async function refreshConfig(savedConfig = null, widgetId = '') {
   }
 
   // 5) 重置播放状态（切换媒体库时停止音箱投放，避免旧源继续占着音箱）
+  if (state.speakerMode && state.speakerDeviceId && api) {
+    const oldSpeaker = normalizeSpeaker(previous?.speaker);
+    if (hasSpeakerBridge(oldSpeaker)) {
+      if (state.speakerSessionSupported === true) {
+        speakerSessionCommand(api, oldSpeaker, state.speakerDeviceId, 'stop').catch(() => {});
+      } else {
+        speakerControl(api, oldSpeaker, 'stop', { deviceId: state.speakerDeviceId }).catch(() => {});
+      }
+    }
+  }
   stopSpeakerWatch();
   speakerWasPlaying = false;
+  speakerLastError = '';
   state.speakerMode = false;
   state.speakerStatus = '';
   state.speakerDeviceId = '';
+  state.speakerWarning = '';
+  state.timer = emptyTimer();
+  stopTimerTick();
   state.playing = false;
   state.currentTime = 0;
   state.duration = 0;
@@ -1816,6 +2196,8 @@ export function enqueue(songs) {
   }
   persist();
   emit();
+  // 音箱会话中把追加后的队列同步给桥接，自动连播才会包含新加入的曲目
+  syncQueueToSpeaker();
 }
 
 /** 从当前播放队列移出指定歌曲（同步卡片来源清单），并维护当前播放索引 */
@@ -1846,8 +2228,10 @@ export function dequeue(songs) {
       state.currentTime = 0;
       state.duration = 0;
       clearMediaSession();
+      stopSpeakerForEmptyQueue();
     } else if (wasPlaying) {
       persist();
+      // 当前曲目被移出队列：重新投放新队列的当前项（会话模式下发一次 session/play 即可整体替换）
       playCurrent();
       return;
     } else {
@@ -1855,6 +2239,8 @@ export function dequeue(songs) {
       state.duration = Number(currentSong()?.duration) || 0;
     }
   }
+  // 当前曲目仍保留时只同步队列与索引，桥接不重投流
+  syncQueueToSpeaker();
   persist();
   emit();
 }
@@ -2034,6 +2420,14 @@ export function togglePlay() {
     return;
   }
   if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      const action = state.playing ? 'pause' : 'play';
+      speakerCommand(action).catch((err) => {
+        setSpeakerError(err?.message || (action === 'pause' ? '暂停音箱失败' : '恢复音箱播放失败'));
+        emit();
+      });
+      return;
+    }
     if (state.playing) {
       speakerControl(api, speakerConfig(), 'pause', { deviceId: state.speakerDeviceId })
         .then(() => {
@@ -2078,6 +2472,13 @@ export function restart() {
   const song = currentSong();
   if (!song) return;
   if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      speakerCommand('restart').catch((err) => {
+        setSpeakerError(err?.message || '重播失败');
+        emit();
+      });
+      return;
+    }
     playOnSpeaker(song);
     return;
   }
@@ -2108,6 +2509,14 @@ export function goTo(direction, _fromEnded = false) {
   if (isAbs()) reportAbsProgress(true);
 
   if (state.speakerMode && hasSpeakerBridge(speakerConfig())) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      // 会话模式：连播与切歌由桥接负责，微应用只下发下一首/上一首
+      speakerCommand(direction > 0 ? 'next' : 'prev').catch((err) => {
+        setSpeakerError(err?.message || '切换音箱曲目失败');
+        emit();
+      });
+      return;
+    }
     let next = state.index + direction;
     if (state.mode === 'shuffle' && direction > 0 && len > 1) {
       for (let guard = 0; guard < 20 && next === state.index; guard += 1) {
@@ -2149,6 +2558,23 @@ export function goTo(direction, _fromEnded = false) {
 
 export function seek(seconds) {
   if (state.speakerMode) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      // 音乐投放到音箱时进度条只读；只有有声书允许拖动章节进度
+      if (!isAbs()) return;
+      const song = currentSong();
+      const dur = Number(song?.duration) || Number(state.duration) || 0;
+      const pos = Math.max(0, Math.min(Number(seconds) || 0, dur || 0));
+      // 先本地更新滑块，避免等待桥接重投期间回弹
+      state.currentTime = pos;
+      speakerSyncPos = pos;
+      speakerSyncAt = Date.now();
+      emit();
+      speakerCommand('seek', { position: pos }).catch((err) => {
+        setSpeakerError(err?.message || '拖动音箱进度失败');
+        emit();
+      });
+      return;
+    }
     state.error = '投放到小爱音箱时暂不支持拖动进度，可切歌或点章节列表跳转';
     emit();
     return;
@@ -2181,6 +2607,29 @@ export function getAbsSkipSeconds() {
  */
 export function skipSeconds(delta) {
   if (state.speakerMode) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      if (!isAbs()) {
+        state.error = '投放到小爱音箱时音乐不支持快进快退，可切换曲目';
+        emit();
+        return;
+      }
+      const step = Number(delta) || 0;
+      // 先本地微调位置，桥接重投后会以快照校准
+      const song = currentSong();
+      const dur = Number(song?.duration) || Number(state.duration) || 0;
+      if (dur > 0) {
+        const next = Math.max(0, Math.min((Number(state.currentTime) || 0) + step, dur));
+        state.currentTime = next;
+        speakerSyncPos = next;
+        speakerSyncAt = Date.now();
+        emit();
+      }
+      speakerCommand('seekRelative', { delta: step }).catch((err) => {
+        setSpeakerError(err?.message || '快进快退失败');
+        emit();
+      });
+      return;
+    }
     state.error = `投放到小爱音箱时暂不支持±${getAbsSkipSeconds()} 秒跳转，可点章节列表跳转`;
     emit();
     return;
@@ -2329,6 +2778,32 @@ export function setVolume(value) {
   const volume = Math.max(0, Math.min(1, Number(value) || 0));
   state.volume = volume;
   if (state.speakerMode && api && hasSpeakerBridge(speakerConfig())) {
+    if (state.speakerSessionSupported === true && state.speakerDeviceId) {
+      persist();
+      emit();
+      const percent = Math.round(volume * 100);
+      const send = () => {
+        if (!(state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId)) return;
+        speakerCommand('setVolume', { volume: percent }).catch((err) => {
+          setSpeakerError(err?.message || '调节音箱音量失败');
+          emit();
+        });
+      };
+      const timerApi = api?.timer;
+      if (speakerVolumeTimer != null) {
+        timerApi?.clearTimeout?.(speakerVolumeTimer);
+        speakerVolumeTimer = null;
+      }
+      if (timerApi?.setTimeout) {
+        speakerVolumeTimer = timerApi.setTimeout(() => {
+          speakerVolumeTimer = null;
+          send();
+        }, 280);
+      } else {
+        send();
+      }
+      return;
+    }
     speakerControl(api, speakerConfig(), 'volume', { deviceId: state.speakerDeviceId, volume: Math.round(volume * 100) })
       .catch((err) => {
         state.error = err?.message || '调节音箱音量失败';
@@ -2354,13 +2829,23 @@ export function setFadeInOut(enabled) {
   emit();
 }
 
-/** 设置播放模式：sequence | loop | single | shuffle */
+/** 设置播放模式：loop | shuffle | single（音箱会话中同步下发桥接，由桥接执行连播/随机） */
 export function setMode(mode) {
   if (!MODES.includes(mode) || state.mode === mode) return;
+  const prev = state.mode;
   state.mode = mode;
   syncLoopFlag();
   persist();
   emit();
+  if (state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId) {
+    speakerCommand('setMode', { mode }).catch((err) => {
+      state.mode = prev;
+      syncLoopFlag();
+      persist();
+      setSpeakerError(err?.message || '切换播放模式失败');
+      emit();
+    });
+  }
 }
 
 /** 切换到下一个播放模式 */
@@ -2377,11 +2862,35 @@ export function clearError() {
 /* 定时停止                                                            */
 /* ------------------------------------------------------------------ */
 
+/** 音箱会话中把定时交给桥接执行；失败回滚本地定时状态并提示 */
+function pushTimerToSpeaker(prevTimer, body) {
+  if (!(state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId)) return;
+  if (!api || !hasSpeakerBridge(speakerConfig())) return;
+  speakerCommand('setTimer', body).catch((err) => {
+    state.timer = prevTimer;
+    ensureTimerTick();
+    setSpeakerError(err?.message || '设置音箱定时失败');
+    emit();
+  });
+}
+
+function pushClearTimerToSpeaker(prevTimer) {
+  if (!(state.speakerMode && state.speakerSessionSupported === true && state.speakerDeviceId)) return;
+  if (!api || !hasSpeakerBridge(speakerConfig())) return;
+  speakerCommand('clearTimer').catch((err) => {
+    state.timer = prevTimer;
+    ensureTimerTick();
+    setSpeakerError(err?.message || '取消音箱定时失败');
+    emit();
+  });
+}
+
 /** 按分钟定时停止（支持小数，最小 0.05 分钟） */
 export function setTimerMinutes(minutes) {
   const value = Number(minutes);
   if (!Number.isFinite(value) || value <= 0) return;
   const m = Math.max(0.05, Math.min(600, value));
+  const prevTimer = state.timer;
   state.timer = {
     ...emptyTimer(),
     active: true,
@@ -2394,6 +2903,7 @@ export function setTimerMinutes(minutes) {
   ensureTimerTick();
   persist();
   emit();
+  pushTimerToSpeaker(prevTimer, { type: 'minutes', minutes: m, remainingSec: Math.max(1, Math.round(m * 60)) });
 }
 
 /** 再播完 count 首后停止（1 表示播完当前歌曲） */
@@ -2401,11 +2911,13 @@ export function setTimerTracks(count) {
   const value = Math.round(Number(count));
   if (!Number.isFinite(value) || value <= 0) return;
   const n = Math.max(1, Math.min(99, value));
+  const prevTimer = state.timer;
   state.timer = { ...emptyTimer(), active: true, type: 'tracks', tracksLeft: n, tracksTotal: n };
   stopTimerTick();
   syncLoopFlag();
   persist();
   emit();
+  pushTimerToSpeaker(prevTimer, { type: 'tracks', tracksLeft: n, tracksTotal: n });
 }
 
 /** 在指定时刻停止（HH:MM；已过则顺延到次日） */
@@ -2418,6 +2930,7 @@ export function setTimerClock(hhmm) {
   const now = new Date();
   const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, mins, 0, 0);
   if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+  const prevTimer = state.timer;
   state.timer = {
     ...emptyTimer(),
     active: true,
@@ -2430,16 +2943,23 @@ export function setTimerClock(hhmm) {
   ensureTimerTick();
   persist();
   emit();
+  pushTimerToSpeaker(prevTimer, {
+    type: 'clock',
+    clock: `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`,
+    remainingSec: Math.max(1, Math.round((target.getTime() - Date.now()) / 1000)),
+  });
 }
 
 /** 取消定时停止 */
 export function clearTimer() {
   if (!state.timer.active) return;
+  const prevTimer = state.timer;
   state.timer = emptyTimer();
   stopTimerTick();
   syncLoopFlag();
   persist();
   emit();
+  pushClearTimerToSpeaker(prevTimer);
 }
 
 /**

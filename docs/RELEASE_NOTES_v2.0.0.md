@@ -3,7 +3,7 @@
 - 应用名称：极音乐·有声书（ZMusic · Audiobooks）
 - 应用标识（microAppId）：`lgcscu-zmusic`
 - 版本号：`2.0.0`
-- 更新日期：2026-12-31
+- 更新日期：2027-01-01（同版本覆盖更新，2026-12-31 首次发布）
 - 开发者：`lgcscu`
 - 安装包：`packages/lgcscu-zmusic-2.0.0.zip`
 - 开源仓库：<https://github.com/lgcscu/sunpanel-zmusic>
@@ -86,8 +86,12 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 **小爱音箱投放（新增，可选）**
 
 - 配套桥接服务已发布 Docker 镜像 `ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`，支持 amd64 与 arm64，一条 compose 即可部署在 NAS 上。
-- 在设置页填入桥接服务地址与管理口令，选中音箱后，点卡片上的 MI 图标即可投放；投放中图标旋转，点一下切回本机播放。
+- 在设置页填入桥接服务地址与管理口令，刷新并选中音箱后，点卡片上的 MI 图标即可投放；投放中图标旋转，点一下切回本机播放。
+- 投放后整条播放队列交给桥接服务托管：自动连播与切歌、暂停恢复、定时停止、有声书按章节快退快进与跨章都在音箱端执行，关掉微应用页面也会继续。音乐卡片的「上一首 / 下一首」是切歌，投放到音箱时音乐进度条只读；有声书「上一首 / 下一首」是 ±15–90 秒快退快进，进度条可拖动（按字节比例估算位置，可能有 1–3 秒误差）。
+- 本机播放中点击 MI 从当前位置续播；切回本机或页面刷新后重新投放会自动接管桥接上仍存在的会话；桥接容器重启后会话显示「已中断」，点播放从原位置续播。
+- 定时停止在音箱模式下由桥接执行，关掉页面也会到点暂停；小米云短暂异常会自动退避重试并在卡片给出提示。
 - 米家扫码登录和账号凭据只存在桥接服务本地，微应用不接触小米账号。不部署桥接服务也不影响其他功能。
+- 说明：小爱音箱桥接属于比较基础的实现，参考了社区公开的小爱音箱 Docker 播放做法，仅供学习研究与个人自托管使用；不保证长期稳定性，也不保证不触发米家 / 小米账号风控，建议使用小号尝试，风险自负。
 
 **其他**
 
@@ -115,8 +119,8 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 ## 六、安装包校验值
 
 - 文件：`packages/lgcscu-zmusic-2.0.0.zip`
-- 大小：292,422 字节
-- SHA-256：`c2aedeb22c9a5891f4e76481c76e8a2440b362124d6b0d1bb61aadeedeee0538`
+- 大小：295,541 字节
+- SHA-256：`4cc766ec0afc038527330889d18fcbe385792e902f49b3472197b5198e66b26a`
 - 包内文件：`app.json`、`icon.png`、`locales/en-US.json`、`locales/zh-CN.json`、`main.js`、`sun-panel-logo.png`
 
 ---
@@ -125,6 +129,8 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 
 - 镜像：`ghcr.io/lgcscu/zmusic-xiaoai-bridge:2.0.0`（同时提供 `latest` 与 `2.0.0` 标签）
 - 架构：linux/amd64、linux/arm64
-- 部署文档：[`bridge/README.md`](../bridge/README.md)（compose、NAS 图形 Compose、docker run 三种方式）
+- 部署文档：[`bridge/README.md`](../bridge/README.md)（compose、NAS 图形 Compose、docker run 三种方式、会话接口说明、风控声明）
 - 标准 compose 示范：[`bridge/docker-compose.yml`](../bridge/docker-compose.yml)，口令放在同目录 `.env`（参考 `.env.example`）
 - 默认端口：8099；数据卷：`/data`；容器以非 root 用户运行
+- 能力接口：`/api/session/play`、`/api/session/command`、`/api/session`（`session-v1`），`/api/stream`（`stream-v2` 滑动续期令牌）
+- 自测：`cd bridge && npm test`（24 个自动化用例）、`npm run soak`（默认 60 分钟稳定性长跑）

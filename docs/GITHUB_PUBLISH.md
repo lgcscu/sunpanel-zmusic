@@ -51,6 +51,7 @@ Audiobookshelf 接入说明见 [`AUDIOBOOKSHELF.md`](AUDIOBOOKSHELF.md)；桥接
 - Release：<https://github.com/lgcscu/sunpanel-zmusic/releases/tag/v2.0.0>
 - 附件：`lgcscu-zmusic-2.0.0.zip`，直链 <https://github.com/lgcscu/sunpanel-zmusic/releases/download/v2.0.0/lgcscu-zmusic-2.0.0.zip>
 - 历史版本 `v1.3.8`、`v1.3.7`、`v1.3.6`、`v1.3.2`、`v1.3.1`、`v1.3.0` 保留。
+- 2027-01-01 同版本覆盖更新：播放会话交由桥接托管（连播、暂停恢复、定时、有声书快进快退与拖动），微应用与桥接均加固；版本号保持 `2.0.0`，安装包、Release 附件、tag `v2.0.0` 与 GHCR 镜像已同步替换。桥接 60 分钟稳定性长跑 35 轮 / 385 步全部通过。
 
 ### 发布步骤
 
@@ -105,8 +106,8 @@ unzip -p packages/lgcscu-zmusic-2.0.0.zip app.json
 ## 8. 安装包校验值（v2.0.0）
 
 - 文件：`packages/lgcscu-zmusic-2.0.0.zip`
-- 大小：292,422 字节
-- SHA-256：`c2aedeb22c9a5891f4e76481c76e8a2440b362124d6b0d1bb61aadeedeee0538`
+- 大小：295,541 字节
+- SHA-256：`4cc766ec0afc038527330889d18fcbe385792e902f49b3472197b5198e66b26a`
 
 ## 9. 版本时间线
 

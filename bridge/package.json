@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "soak": "node test/soak.mjs"
   }
 }

@@ -73,18 +73,6 @@ export class CookieJar {
   }
 }
 
-export function absorbSetCookie(jar, setCookie = []) {
-  for (const raw of setCookie) {
-    const first = String(raw || '').split(';')[0]
-    const pos = first.indexOf('=')
-    if (pos <= 0) continue
-    const name = first.slice(0, pos).trim()
-    const value = first.slice(pos + 1).trim()
-    if (value === '') delete jar.values[name]
-    else jar.values[name] = value
-  }
-}
-
 export function findSetCookieValue(setCookie = [], name) {
   for (const raw of setCookie) {
     const first = String(raw || '').split(';')[0]
@@ -160,8 +148,34 @@ export async function requestWithRedirects(url, options = {}, maxRedirects = 10)
   throw new Error('重定向次数过多')
 }
 
-/** 轻量探测音频源是否可达且可播：拿到响应头即断开，不缓冲正文，避免拉整首文件 */
-export function probeUrl(url, { headers = {}, maxRedirects = 5, timeoutMs = 8000, insecureTLS = false } = {}) {
+const TLS_ERROR_CODES = new Set([
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+  'EPROTO',
+])
+
+export function isTlsCertificateError(err) {
+  return Boolean(err && TLS_ERROR_CODES.has(String(err.code || '')))
+}
+
+/**
+ * 轻量探测音频源是否可达且可播：拿到响应头即断开，不缓冲正文。
+ * validateHost: (url: URL) => boolean，用于限制重定向目标；insecureTLS 可为布尔或 (url) => boolean
+ */
+export function probeUrl(url, {
+  headers = {},
+  maxRedirects = 5,
+  timeoutMs = 8000,
+  insecureTLS = false,
+  validateHost = null,
+} = {}) {
   return new Promise((resolve) => {
     const attempt = (target, hdrs, hops) => {
       let parsed
@@ -171,6 +185,15 @@ export function probeUrl(url, { headers = {}, maxRedirects = 5, timeoutMs = 8000
         resolve({ ok: false, error: '音频地址不是合法 URL' })
         return
       }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        resolve({ ok: false, error: '仅支持 http/https 音频地址' })
+        return
+      }
+      if (validateHost && !validateHost(parsed)) {
+        resolve({ ok: false, code: 'HOST_NOT_ALLOWED', error: '音频地址不在媒体库主机白名单中' })
+        return
+      }
+      const insecure = typeof insecureTLS === 'function' ? Boolean(insecureTLS(parsed)) : Boolean(insecureTLS)
       const transport = parsed.protocol === 'https:' ? https : http
       const req = transport.request(
         parsed,
@@ -178,23 +201,46 @@ export function probeUrl(url, { headers = {}, maxRedirects = 5, timeoutMs = 8000
           method: 'GET',
           headers: { 'User-Agent': 'Mozilla/5.0', Range: 'bytes=0-1', ...hdrs },
           timeout: timeoutMs,
-          ...(insecureTLS ? { rejectUnauthorized: false } : {}),
+          ...(insecure ? { rejectUnauthorized: false } : {}),
         },
         (res) => {
           const status = res.statusCode || 0
           const location = res.headers.location
           const contentType = String(res.headers['content-type'] || '')
           res.destroy()
-          if (status >= 300 && status < 400 && location && hops < maxRedirects) {
+          if (status >= 300 && status < 400 && location) {
+            if (hops >= maxRedirects) {
+              resolve({ ok: false, status, host: parsed.host, error: '音频源重定向次数过多' })
+              return
+            }
+            let next
+            try {
+              next = new URL(location, target)
+            } catch {
+              resolve({ ok: false, status, host: parsed.host, error: '音频源重定向地址无效' })
+              return
+            }
             const clean = { ...hdrs }
             delete clean.Authorization
-            attempt(new URL(location, target).toString(), clean, hops + 1)
+            attempt(next.toString(), clean, hops + 1)
             return
           }
           resolve({ ok: status >= 200 && status < 300, status, contentType, host: parsed.host })
         }
       )
-      const fail = (err) => resolve({ ok: false, host: parsed.host, error: err?.code || err?.message || '网络错误' })
+      const fail = (err) => {
+        if (isTlsCertificateError(err)) {
+          resolve({
+            ok: false,
+            host: parsed.host,
+            code: err.code,
+            tlsError: true,
+            error: `HTTPS 证书校验失败（${err.code}），如为自签名证书请在桥接管理页将该主机加入「允许自签名证书」`,
+          })
+          return
+        }
+        resolve({ ok: false, host: parsed.host, code: err?.code || '', error: err?.code || err?.message || '网络错误' })
+      }
       req.on('timeout', () => req.destroy(new Error('连接超时')))
       req.on('error', fail)
       req.end()
@@ -203,55 +249,12 @@ export function probeUrl(url, { headers = {}, maxRedirects = 5, timeoutMs = 8000
   })
 }
 
-/** 不缓冲整首音频，直接把上游响应流式转发给下游 */
-export function streamRequest(url, { method = 'GET', headers = {}, sink, maxRedirects = 5, insecureTLS = false } = {}) {
-  return new Promise((resolve, reject) => {
-    let parsed
-    try {
-      parsed = new URL(url)
-    } catch (err) {
-      reject(err)
-      return
-    }
-    const transport = parsed.protocol === 'https:' ? https : http
-    const req = transport.request(
-      parsed,
-      {
-        method,
-        headers: { 'User-Agent': 'Mozilla/5.0', ...headers },
-        timeout: 300_000,
-        ...(insecureTLS ? { rejectUnauthorized: false } : {}),
-      },
-      (upstream) => {
-        if (upstream.statusCode >= 300 && upstream.statusCode < 400 && upstream.headers.location && maxRedirects > 0) {
-          upstream.resume()
-          const next = new URL(upstream.headers.location, url).toString()
-          const clean = { ...headers }
-          delete clean.Authorization
-          streamRequest(next, { method, headers: clean, sink, maxRedirects: maxRedirects - 1, insecureTLS }).then(resolve, reject)
-          return
-        }
-        const out = {}
-        for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
-          if (upstream.headers[key] !== undefined) out[key] = upstream.headers[key]
-        }
-        out['cache-control'] = 'no-store'
-        sink.writeHead(upstream.statusCode || 502, out)
-        if (method === 'HEAD') {
-          upstream.resume()
-          upstream.on('end', () => {
-            sink.end()
-            resolve(upstream.statusCode || 502)
-          })
-          return
-        }
-        upstream.on('error', reject)
-        upstream.pipe(sink)
-        upstream.on('end', () => resolve(upstream.statusCode || 200))
-      }
-    )
-    req.on('timeout', () => req.destroy(new Error('回源超时')))
-    req.on('error', reject)
-    req.end()
-  })
+export function networkErrorMessage(err) {
+  const code = String(err?.code || '')
+  if (code === 'ECONNREFUSED') return '连接被拒绝'
+  if (code === 'ENOTFOUND') return '域名无法解析'
+  if (code === 'ETIMEDOUT' || err?.message === '连接超时' || err?.message === '回源超时') return '连接超时'
+  if (code === 'ECONNRESET') return '连接被重置'
+  if (code === 'EHOSTUNREACH') return '主机不可达'
+  return code || err?.message || '网络错误'
 }

@@ -669,7 +669,7 @@ export class WidgetConfig extends SunPanelPageElement {
     this.requestUpdate();
   }
 
-  async _loadSpeakerDevices() {
+  async _loadSpeakerDevices(refresh = true) {
     const cfg = normalizeSpeaker(this.form.speaker);
     if (!/^https?:\/\//i.test(cfg.bridgeUrl) || !cfg.bridgeToken) {
       this.speakerStatusMsg = '请先填写桥接服务地址与管理口令';
@@ -679,13 +679,13 @@ export class WidgetConfig extends SunPanelPageElement {
     this.speakerStatusMsg = '正在连接桥接服务…';
     this.requestUpdate();
     try {
-      const res = await speakerDevices(this.spCtx.api, cfg, true);
+      const res = await speakerDevices(this.spCtx.api, cfg, refresh);
       this.speakerDevices = res.devices;
       this.speakerStatusMsg = res.devices.length
         ? `已发现 ${res.devices.length} 台音箱${res.loggedIn ? '' : '（桥接服务尚未登录米家，请打开桥接服务页面扫码）'}`
         : '未发现音箱，请先在桥接服务页面扫码登录米家并勾选设备';
     } catch (err) {
-      this.speakerDevices = [];
+      if (refresh) this.speakerDevices = [];
       this.speakerStatusMsg = err?.message || '连接桥接服务失败';
     }
     this.requestUpdate();
@@ -700,12 +700,20 @@ export class WidgetConfig extends SunPanelPageElement {
           <span class="summary-icon">▸</span>
           <span class="summary-title">小爱音箱投放（可选）</span>
           <span class="summary-value">${summary}</span>
-          <button type="button" class="expand-btn" @click=${() => { this.speakerExpanded = true; this.requestUpdate(); }}>
+          <button type="button" class="expand-btn" @click=${() => {
+    this.speakerExpanded = true;
+    this.requestUpdate();
+    // 展开时若已配置桥接且尚无设备清单，自动读一次（不强制刷新，避免频繁打扰米家云端）
+    if (!this.speakerDevices.length && /^https?:\/\//i.test(s.bridgeUrl) && s.bridgeToken) {
+      this._loadSpeakerDevices(false);
+    }
+  }}>
             ${this.t('CFG_BTN_EXPAND')}
           </button>
         </div>
       </section>`;
     }
+    const selectedMissing = Boolean(s.deviceId) && !this.speakerDevices.some((d) => d.id === s.deviceId);
     return html`<section>
       <div class="section-head">
         <h2>小爱音箱投放（可选）</h2>
@@ -714,7 +722,11 @@ export class WidgetConfig extends SunPanelPageElement {
         </button>
       </div>
       <div class="hint" style="margin:-4px 0 10px">
-        需在 NAS 上部署极音乐小爱音箱桥接服务。米家扫码登录与账号凭据只保存在桥接服务本地，微应用不接触小米账号，仅通过合规网络接口下发播放指令。
+        需在 NAS 上部署极音乐小爱音箱桥接服务（Docker 镜像 ghcr.io/lgcscu/zmusic-xiaoai-bridge）。
+        米家扫码登录与账号凭据只保存在桥接服务本地，微应用不接触小米账号，仅通过合规网络接口下发播放指令。
+        <br />
+        本项目属于比较基础的个人自托管实现，参考了社区公开的小爱音箱 Docker 播放做法，仅供学习研究；
+        不保证长期稳定性，也不保证不触发小米账号风控，建议使用小号尝试，风险自负。
       </div>
       <div class="checks">
         <label class="check">
@@ -729,11 +741,12 @@ export class WidgetConfig extends SunPanelPageElement {
       <input type="password" placeholder="服务启动日志中打印的管理口令" .value=${s.bridgeToken}
         @input=${(e) => this._updateSpeaker('bridgeToken', e.target.value)} />
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
-        <button type="button" @click=${() => this._loadSpeakerDevices()}>获取音箱设备</button>
+        <button type="button" @click=${() => this._loadSpeakerDevices(true)}>刷新音箱设备</button>
         <select .value=${s.deviceId} @change=${(e) => this._updateSpeaker('deviceId', e.target.value)}
           style="flex:1;padding:7px;border:1px solid #c6ccd8;border-radius:6px">
           <option value="">使用桥接服务默认设备</option>
-          ${this.speakerDevices.map((d) => html`<option value=${d.id}>${d.name}（${d.hardware}）</option>`)}
+          ${selectedMissing ? html`<option value=${s.deviceId}>当前选择：${s.deviceId}（未在设备列表中）</option>` : nothing}
+          ${this.speakerDevices.map((d) => html`<option value=${d.id}>${d.name}（${d.hardware}）${d.online === false ? ' · 离线' : ''}</option>`)}
         </select>
       </div>
       ${this.speakerStatusMsg ? html`<div class="hint" style="margin:6px 0 0">${this.speakerStatusMsg}</div>` : nothing}

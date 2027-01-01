@@ -1,6 +1,9 @@
 import {
   ACCOUNT_BASE_URL,
   MINA_API_BASE_URL,
+  DEFAULT_COMMAND_GAP_MS,
+  DEFAULT_COMMAND_JITTER_MS,
+  TOKEN_REFRESH_COOLDOWN_MS,
   MINA_SID,
   QR_LOGIN_SID,
   QR_MAX_POLL_COUNT,
@@ -41,10 +44,18 @@ function extractBigIntField(text, field) {
 class TimeoutError extends Error {}
 
 export class XiaomiClient {
-  constructor(store) {
+  constructor(store, options = {}) {
     this.store = store
     this.qrSession = null
     this.queues = new Map()
+    this.accountBaseUrl = String(options.accountBaseUrl || ACCOUNT_BASE_URL).replace(/\/+$/, '')
+    this.minaBaseUrl = String(options.minaBaseUrl || MINA_API_BASE_URL).replace(/\/+$/, '')
+    this.commandGapMs = options.commandGapMs === undefined ? DEFAULT_COMMAND_GAP_MS : Number(options.commandGapMs) || 0
+    this.commandJitterMs = options.commandJitterMs === undefined ? DEFAULT_COMMAND_JITTER_MS : Number(options.commandJitterMs) || 0
+    this.refreshCooldownMs = options.refreshCooldownMs === undefined ? TOKEN_REFRESH_COOLDOWN_MS : Number(options.refreshCooldownMs) || 0
+    this.refreshPromise = null
+    this.refreshCooldownUntil = 0
+    this.lastRequestAt = new Map()
   }
 
   get token() {
@@ -70,13 +81,18 @@ export class XiaomiClient {
     return expireAt - Date.now() > TOKEN_REFRESH_THRESHOLD_HOURS * 3600 * 1000
   }
 
+  serviceTokenRemainingMs() {
+    const expireAt = Number(this.token?.expiresAt) || 0
+    return expireAt - Date.now()
+  }
+
   // ===== 扫码登录 =====
 
   async getQRCode() {
     this.qrSession = null
     const jar = new CookieJar()
     const deviceId = this.ensureDeviceId()
-    const stepUrl = `${ACCOUNT_BASE_URL}/pass/serviceLogin?sid=${QR_LOGIN_SID}&_json=true`
+    const stepUrl = `${this.accountBaseUrl}/pass/serviceLogin?sid=${QR_LOGIN_SID}&_json=true`
     const stepRes = await request(stepUrl, {
       headers: {
         'User-Agent': this.userAgent,
@@ -90,7 +106,7 @@ export class XiaomiClient {
     const callback = pickString(step, 'callback')
     if (!sign || !qs || !callback) return null
 
-    const qrUrl = `${ACCOUNT_BASE_URL}/longPolling/loginUrl?${encodeForm({
+    const qrUrl = `${this.accountBaseUrl}/longPolling/loginUrl?${encodeForm({
       _qrsize: '240',
       qs,
       sid: QR_LOGIN_SID,
@@ -196,7 +212,7 @@ export class XiaomiClient {
       'sdkVersion=3.8.6',
     ]
     if (cUserId) cookie.push(`cUserId=${cUserId}`)
-    const url = `${ACCOUNT_BASE_URL}/pass/serviceLogin?sid=${sid}&_json=true`
+    const url = `${this.accountBaseUrl}/pass/serviceLogin?sid=${sid}&_json=true`
     const res = await request(url, {
       headers: { 'User-Agent': this.userAgent, Cookie: cookie.join('; ') },
     })
@@ -231,15 +247,46 @@ export class XiaomiClient {
     return { ok: true }
   }
 
-  async refreshServiceToken() {
+  /** 用 passToken 换 serviceToken：并发调用合并为一次（singleflight），失败后进入冷却避免循环重试 */
+  async refreshServiceToken({ force = false } = {}) {
     const t = this.token
     if (!t?.passToken || !t?.userId) return false
-    try {
-      const ok = await this.exchangeServiceToken(t.passToken, t.userId, MINA_SID, t.cUserId)
-      return ok.ok
-    } catch {
-      return false
+    const now = Date.now()
+    if (!force && this.refreshCooldownUntil > now) return false
+    if (this.refreshPromise) return this.refreshPromise
+    this.refreshPromise = (async () => {
+      try {
+        const ok = await this.exchangeServiceToken(t.passToken, t.userId, MINA_SID, t.cUserId)
+        if (ok.ok) {
+          this.refreshCooldownUntil = 0
+          return true
+        }
+        this.refreshCooldownUntil = Date.now() + this.refreshCooldownMs
+        return false
+      } catch {
+        this.refreshCooldownUntil = Date.now() + this.refreshCooldownMs
+        return false
+      } finally {
+        this.refreshPromise = null
+      }
+    })()
+    return this.refreshPromise
+  }
+
+  /** 请求前检查：serviceToken 剩余不足 3 小时则主动续期；冷却期内不重复尝试 */
+  async ensureFreshToken() {
+    const t = this.token
+    if (!t?.serviceToken || !t?.userId) throw new Error('尚未登录小米账号')
+    if (this.isServiceTokenValid()) return
+    const remaining = this.serviceTokenRemainingMs()
+    if (remaining > 0) {
+      await this.refreshServiceToken()
+      return
     }
+    // 已过期：尝试续期一次，失败则要求重新扫码；冷却期内不再重复尝试
+    if (this.refreshCooldownUntil > Date.now()) throw new Error('登录态已过期，请重新扫码')
+    const ok = await this.refreshServiceToken({ force: true })
+    if (!ok) throw new Error('登录态已过期，请重新扫码')
   }
 
   logout() {
@@ -250,6 +297,7 @@ export class XiaomiClient {
   // ===== MiNA 指令 =====
 
   async minaRequest(method, url, body, retried = false) {
+    if (!retried) await this.ensureFreshToken()
     const t = this.token
     if (!t?.serviceToken || !t?.userId) throw new Error('尚未登录小米账号')
     const headers = {
@@ -259,12 +307,12 @@ export class XiaomiClient {
     if (body !== undefined) headers['Content-Type'] = 'application/x-www-form-urlencoded'
     let res
     try {
-      res = await request(url, { method, headers, body })
-    } catch {
+      res = await request(url, { method, headers, body, timeoutMs: 15000 })
+    } catch (err) {
       throw new TimeoutError('连接小米服务失败')
     }
     if (res.status === 401 && !retried) {
-      if (await this.refreshServiceToken()) {
+      if (this.refreshCooldownUntil <= Date.now() && await this.refreshServiceToken({ force: true })) {
         return this.minaRequest(method, url, body, true)
       }
       throw new Error('登录态已过期，请重新扫码')
@@ -276,7 +324,7 @@ export class XiaomiClient {
   async getDeviceList() {
     const merged = new Map()
     for (const master of ['0', '1']) {
-      const data = await this.minaRequest('GET', `${MINA_API_BASE_URL}/admin/v2/device_list?master=${master}`)
+      const data = await this.minaRequest('GET', `${this.minaBaseUrl}/admin/v2/device_list?master=${master}`)
       for (const item of Array.isArray(data?.data) ? data.data : []) {
         const deviceID = String(item?.deviceID || item?.deviceId || '')
         if (!deviceID || merged.has(deviceID)) continue
@@ -301,6 +349,12 @@ export class XiaomiClient {
 
   ubus(deviceId, method, message = {}) {
     return this.enqueue(deviceId, async () => {
+      // 同一设备的云端指令串行执行，并保持最小间隔 + 随机抖动，降低触发风控的概率
+      const last = this.lastRequestAt.get(deviceId) || 0
+      const gap = this.commandGapMs + (this.commandJitterMs > 0 ? Math.random() * this.commandJitterMs : 0)
+      const wait = last + gap - Date.now()
+      if (wait > 0) await delay(wait)
+      this.lastRequestAt.set(deviceId, Date.now())
       const body = encodeForm({
         deviceId,
         method,
@@ -308,7 +362,7 @@ export class XiaomiClient {
         message: JSON.stringify(message),
         requestId: generateRequestId(),
       })
-      const res = await this.minaRequest('POST', `${MINA_API_BASE_URL}/remote/ubus`, body)
+      const res = await this.minaRequest('POST', `${this.minaBaseUrl}/remote/ubus`, body)
       if (!res || Number(res.code) !== 0) return { ok: false, error: '云端未受理' }
       const inner = res.data
       if (inner && typeof inner === 'object' && 'code' in inner && Number(inner.code) !== 0) {
@@ -422,7 +476,9 @@ export class XiaomiClient {
     for (let i = 0; i < 2; i++) {
       await delay(700)
       const info = this.parseStatusInfo(await this.getPlayerStatus(deviceId))
-      if (info.status !== PLAY_STATUS_PLAYING) return { state: 'paused' }
+      if (info.status !== PLAY_STATUS_PLAYING) {
+        return { state: 'paused', position: info.position, duration: info.duration }
+      }
     }
     const stopped = await this.operation(deviceId, 'stop')
     return stopped.ok ? { state: 'stopped' } : { state: 'paused' }

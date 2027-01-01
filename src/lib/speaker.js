@@ -74,6 +74,38 @@ export async function speakerHealth(api, speaker) {
   return speakerCall(api, speaker, '/api/health');
 }
 
+/** 桥接服务是否支持会话引擎（/api/session/*）；旧版桥接仅支持单曲 /api/play */
+export function speakerSupportsSession(health) {
+  const features = health && Array.isArray(health.features) ? health.features : [];
+  return features.includes('session-v1');
+}
+
+/**
+ * 从媒体库配置与音频地址中提取回源主机白名单。
+ * 桥接服务只允许回源到会话登记的主机（忽略端口），并始终拦截云元数据地址。
+ */
+export function allowedHostsForConfig(config, urls = []) {
+  const hosts = [];
+  const add = (value) => {
+    const raw = String(value || '').trim();
+    if (!raw) return;
+    try {
+      const u = new URL(raw);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname && !hosts.includes(u.hostname)) {
+        hosts.push(u.hostname);
+      }
+    } catch {
+      // 非法地址忽略
+    }
+  };
+  if (config) {
+    add(config.apiBase);
+    add(config.streamBase);
+  }
+  if (Array.isArray(urls)) urls.forEach(add);
+  return hosts.slice(0, 16);
+}
+
 export async function speakerDevices(api, speaker, refresh = false) {
   const data = await speakerCall(api, speaker, `/api/devices${refresh ? '?refresh=1' : ''}`);
   return {
@@ -137,6 +169,59 @@ export async function speakerControl(api, speaker, action, options = {}) {
       ...(action === 'volume' ? { volume: Number(options.volume) || 0 } : {}),
     },
   });
+}
+
+/**
+ * 把一首歌/一节有声书映射成桥接会话队列项。
+ * - 音乐与多文件有声书：startAt=0、endAt=0、totalDuration=duration；
+ * - 单文件多章节有声书（sharedStream）：登记整本书切片 startAt/endAt/totalDuration，
+ *   桥接服务按比例换算字节范围代理出单章音频流。
+ */
+export function songToSpeakerQueueItem(song, config, index = 0) {
+  if (!song || !config) return null;
+  const url = config.type === 'audiobookshelf'
+    ? absSongStreamUrl(config, song)
+    : getStreamUrl(config, song.id);
+  if (!url) return null;
+  const duration = Number(song.duration) || 0;
+  if (!(duration > 0)) return null;
+  const abs = song.abs || null;
+  const shared = Boolean(config.type === 'audiobookshelf' && abs?.sharedStream);
+  const startAt = shared ? Math.max(0, Number(abs.startOffset) || 0) : 0;
+  const endAt = shared ? Math.max(0, Number(abs.endOffset) || 0) : 0;
+  const totalDuration = shared
+    ? Math.max(0, Number(abs.duration) || endAt || (startAt + duration))
+    : duration;
+  return {
+    key: String(song.id || `${song.title || ''}|${song.artist || ''}|${index}`),
+    title: song.title || '',
+    artist: song.artist || '',
+    url,
+    headers: {},
+    duration,
+    startAt,
+    endAt,
+    totalDuration,
+    audioId: abs?.audioId ? String(abs.audioId) : '',
+  };
+}
+
+/* ---------------------- 会话引擎接口（桥接 2.0+） ---------------------- */
+
+export async function speakerSessionPlay(api, speaker, body) {
+  return speakerCall(api, speaker, '/api/session/play', { method: 'POST', body });
+}
+
+export async function speakerSessionCommand(api, speaker, deviceId, action, extra = {}) {
+  return speakerCall(api, speaker, '/api/session/command', {
+    method: 'POST',
+    body: { deviceId, action, ...extra },
+  });
+}
+
+export async function speakerSessionGet(api, speaker, deviceId) {
+  const query = `?deviceId=${encodeURIComponent(deviceId)}`;
+  return speakerCall(api, speaker, `/api/session${query}`);
 }
 
 export async function speakerStatus(api, speaker, deviceId = '') {

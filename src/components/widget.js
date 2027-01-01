@@ -1842,13 +1842,23 @@ export class Widget extends SunPanelWidgetElement {
     }
   }
 
+  /**
+   * 投放到小爱音箱时进度条只读（音乐库）：音箱端无法精确跳转，只能切歌。
+   * 有声书章节进度允许拖动（桥接按字节比例重投单章流）。
+   */
+  get _progressLocked() {
+    return Boolean(this._view.speakerMode) && !this._isAbs;
+  }
+
   /** 常显进度条（歌曲 / 章节播放进度，带起始与结束时间），位于各尺寸歌词区或画面下方 */
   _progressBar() {
     const duration = this._view.duration || 0;
     const current = Math.min(this._view.currentTime || 0, duration || this._view.currentTime || 0);
     const percent = duration > 0 ? Math.max(0, Math.min(100, (current / duration) * 100)) : 0;
+    const locked = this._progressLocked;
     return html`<div
-      class="progress-row card-progress"
+      class="progress-row card-progress ${locked ? 'locked' : ''}"
+      title=${locked ? '投放到小爱音箱时音乐不支持拖动进度' : ''}
       @click=${(event) => event.stopPropagation()}
       @pointerdown=${(event) => this._onProgressDown(event)}
     >
@@ -1860,8 +1870,15 @@ export class Widget extends SunPanelWidgetElement {
         max=${duration || 1}
         step="1"
         .value=${current}
+        ?disabled=${locked}
         style=${`--p:${percent.toFixed(2)}%`}
-        @input=${(event) => player.seek(Number(event.target.value))}
+        @input=${(event) => {
+    if (locked) {
+      event.target.value = String(current);
+      return;
+    }
+    player.seek(Number(event.target.value));
+  }}
       />
       <span>${formatDuration(duration)}</span>
     </div>`;
@@ -1870,6 +1887,8 @@ export class Widget extends SunPanelWidgetElement {
   /** 拖动进度条期间钉住控件，松手后重新计时 4 秒 */
   _onProgressDown(event) {
     event.stopPropagation();
+    // 只读进度条：不进入拖动状态，避免误触改变数值
+    if (this._progressLocked) return;
     this._progressDragging = true;
     this._refreshHideTimer();
     this._clearProgressDrag();
@@ -2472,6 +2491,7 @@ export class Widget extends SunPanelWidgetElement {
     else content = this._renderStandard();
 
     const error = this._view.error || '';
+    const warning = this._view.speakerWarning || '';
     return html`<div class="widget ${dark}">
       ${content}
       ${this.favToast ? html`<div class="fav-toast" role="status">${this.favToast}</div>` : nothing}
@@ -2480,7 +2500,11 @@ export class Widget extends SunPanelWidgetElement {
               <span>${error}</span>
               <button title="关闭" @click=${() => { this.dismissedPlaybackError = error; }}>✕</button>
             </div>`
-    : nothing}
+    : (warning
+      ? html`<div class="playback-error warning" role="status" @click=${(event) => event.stopPropagation()}>
+              <span>${warning}</span>
+            </div>`
+      : nothing)}
       ${this._timerPopover()}
     </div>`;
   }
@@ -3053,6 +3077,14 @@ export class Widget extends SunPanelWidgetElement {
       line-height: 1.4;
       box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
       overflow-wrap: anywhere;
+    }
+    .playback-error.warning {
+      background: rgba(146, 64, 14, 0.95);
+    }
+    .card-progress.locked .progress,
+    .progress-row.locked .progress {
+      opacity: 0.65;
+      cursor: default;
     }
     .playback-error span {
       flex: 1;
