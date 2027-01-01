@@ -9,7 +9,8 @@
 > **[2.0.0 质量修订]** 按只读软件测试与隐私审查报告全量修复 38 项问题，版本号仍为 `2.0.0`，覆盖已发布 zip、Release 附件、git tag 与 GHCR 镜像。要点：
 > - 会话引擎：自动切歌重试定时器随用户命令清除并设连续失败熔断，失败令牌即时回收，暂停恢复 15s 容差不再短路，短曲宽限不再重复投流，重复 key 去重，定时分钟按剩余秒数折算，移除死字段，会话持久化异步化并限制体积/空闲回收；
 > - 微应用：投放前经 `/api/health` 能力协商（支持升级后自动恢复）、快照 revision 丢弃旧包、守望断路退出播放态、命令序号防回滚竞态、切库/换设备/投放失败回退链路修正、主页面音乐进度条只读锁定；
-> - 安全与性能：异步 scrypt + 短期鉴权缓存、回源固定解析 IP 防 DNS rebinding、登录换票重定向主机与 Cookie 校验、旧 `/api/play` 强制白名单、首次管理口令不打印 stdout 且 `xiaomi.json` AES-256-GCM 加密、并发流与连接上限、管理页 CSP、Actions 固定 commit SHA + Dependabot、桥接管理口令纳入微应用加密字段并提示 HTTP 弱保护；
+> - 安全与性能：异步 scrypt + 短期鉴权缓存、回源固定解析 IP 防 DNS rebinding、登录换票重定向主机与 Cookie 校验、旧 `/api/play` 强制白名单、首次管理口令不打印 stdout 且 `xiaomi.json` AES-256-GCM 加密、并发流与连接上限、管理页 CSP、Actions 固定 commit SHA + Dependabot、桥接管理口令纳入微应用加密字段；
+> - 凭证加密：`secret-store.js` 改为纯 JS AES-256-GCM（`@noble/ciphers` + `@noble/hashes`），不再依赖 `crypto.subtle`，密文格式与旧 WebCrypto 版一致；修复通过 HTTP 地址访问 Sun-Panel 时读取不到 `enc:a1:` 凭证、设置页保存被校验拦截甚至把凭证写空的问题，旧 `enc:x1:` 密文仍可读取；
 > - 投放状态机：新会话 revision 改为单调递增，退出/重建会话时重置微应用快照基线并丢弃停止轮询后的迟到响应；MI 投放按钮在请求结束（含失败）后刷新 pending 状态，修复“投放后按钮一直旋转、点随便听听后音箱播放键失效、音乐控件无法控制音箱”的问题。
 > - 测试与文档：修复 flaky 断言，补旧版降级接口与安全回归用例，长跑脚本补 CPU/fd/RT 分位与 `SOAK_PROFILE=production` 生产参数档，泛化文档中的个人环境指纹。
 

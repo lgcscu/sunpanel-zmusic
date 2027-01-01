@@ -37,6 +37,8 @@
     "vite-plugin-eslint": "^1.8.1"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/hashes": "^2.5.1",
     "lit": "^3.3.2",
     "lit-html": "^3.3.2"
   }

@@ -96,6 +96,7 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 **其他**
 
 - 修复媒体库 3 端口提示，改为 Audiobookshelf 官方默认 13378，容器改过端口的以实际为准。
+- 修复通过 HTTP 地址访问 Sun-Panel 时设置页无法保存凭证的问题：凭证加密改用纯 JS AES-GCM，HTTP 与 HTTPS 通用，已保存的凭证无需重新填写。
 - 中英文语言包的提示文案同步更新。
 
 ---
@@ -119,8 +120,8 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music (Jiyinyue, Navidrome) and 
 ## 六、安装包校验值
 
 - 文件：`packages/lgcscu-zmusic-2.0.0.zip`
-- 大小：297,143 字节
-- SHA-256：`3334552094317d82caf129b29c66440b865110fc88ae74f3c7f2cc6c18a056fd`
+- 大小：306,300 字节
+- SHA-256：`4def6d3e57f26b4370b38c15bfc87cbfd74642eeaf15074740f3ab17f33004f8`
 - 包内文件：`app.json`、`icon.png`、`locales/en-US.json`、`locales/zh-CN.json`、`main.js`、`sun-panel-logo.png`
 
 ---
