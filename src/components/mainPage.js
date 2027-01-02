@@ -2068,8 +2068,8 @@ export class MainPage extends SunPanelPageElement {
             ${this.playback.config?.speaker?.enabled
     ? html`<button
                 class="round speaker ${this.playback.speakerMode ? 'active casting' : ''}"
-                title=${this.t('WIDGET_SPEAKER_ON')}
-                aria-label=${this.t('WIDGET_SPEAKER_ON')}
+                title=${this.t(this.playback.speakerMode ? 'WIDGET_SPEAKER_OFF' : 'WIDGET_SPEAKER_ON')}
+                aria-label=${this.t(this.playback.speakerMode ? 'WIDGET_SPEAKER_OFF' : 'WIDGET_SPEAKER_ON')}
                 @click=${() => this._toggleSpeaker()}
               >
                 ${ICON_SPEAKER}

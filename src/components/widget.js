@@ -1002,9 +1002,7 @@ export class Widget extends SunPanelWidgetElement {
   _switchLibraryButton() {
     const slots = this._librarySlots;
     if (slots.length < 2 || !this._widgetId) return nothing;
-    const index = slots.indexOf(this._activeSlot);
-    const next = slots[(index + 1) % slots.length] || slots[0];
-    const title = `${this.t('WIDGET_SWITCH_LIBRARY')} · ${this._slotName(next)}`;
+    const title = this.t('WIDGET_SWITCH_LIBRARY');
     return html`<button
       class="head-btn switch-lib ${this._switchingLib ? 'pending' : ''}"
       title=${title}
@@ -1023,7 +1021,7 @@ export class Widget extends SunPanelWidgetElement {
     const on = Boolean(this._view.speakerMode);
     // 音箱播放渠道开启时图标持续旋转；未点击默认本地播放，其他按键不改变渠道
     const casting = on;
-    const title = this.t('WIDGET_SPEAKER_ON');
+    const title = this.t(on ? 'WIDGET_SPEAKER_OFF' : 'WIDGET_SPEAKER_ON');
     return html`<button
       class="head-btn mi ${on ? 'active' : ''} ${casting ? 'casting' : ''} ${this._speakerBusy ? 'pending' : ''}"
       title=${title}

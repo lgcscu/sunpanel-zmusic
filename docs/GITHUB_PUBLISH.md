@@ -100,7 +100,7 @@ unzip -p packages/lgcscu-zmusic-2.1.0.zip app.json
 - [x] `packages/lgcscu-zmusic-2.1.0.zip` 已生成且结构符合第 6 节。
 - [x] 产物无新增禁用标识符：`dist/main.js` 中 `XMLHttpRequest`、`axios`、`WebSocket`、`sendBeacon` 均为 0；唯一一处 `fetch(` 来自平台 SDK 语言包加载器（与 2.0.0 一致）。
 - [x] 桥接 `npm test` 30/30 通过；本地真实 ffmpeg 冒烟通过（copy-flac / copy-mp3 / flac / 整文件透传）。
-- [x] GitHub 已推送 `main` 与 `v2.1.0` tag，Release 附件存在 `lgcscu-zmusic-2.1.0.zip`（311,786 字节，含同版本修订）。
+- [x] GitHub 已推送 `main` 与 `v2.1.0` tag，Release 附件存在 `lgcscu-zmusic-2.1.0.zip`（311,740 字节，含同版本修订）。
 - [x] GHCR 存在 `ghcr.io/lgcscu/zmusic-bridge:2.1.0`（amd64/arm64，镜像历史含 `apk add ffmpeg`）与 `latest`。
 - [x] 仓库与文档已脱敏：不含个人邮箱、个人 NAS 地址与账号名。
 - [ ] 微应用商店上传 `lgcscu-zmusic-2.1.0.zip`，填写 `RELEASE_NOTES_v2.1.0.md` 中的简介、更新日志。
@@ -109,8 +109,8 @@ unzip -p packages/lgcscu-zmusic-2.1.0.zip app.json
 ## 8. 安装包校验值（v2.1.0）
 
 - 文件：`packages/lgcscu-zmusic-2.1.0.zip`
-- 大小：311,786 字节
-- SHA-256：`7d3d1f85ca13973b184bb73f3ce433535926ddefc515aaae43569c34821458da`
+- 大小：311,740 字节
+- SHA-256：`46a7439f64bf4a0ebc32b8c20481a6054ac675eb59199b6cf8cfb9657958e3ef`
 
 ## 9. 版本时间线
 
