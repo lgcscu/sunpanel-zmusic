@@ -39,8 +39,8 @@ services:
     image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
-    # NAS 自动创建的挂载目录属主为 root，镜像默认 node(1000) 会报 EACCES；以 root 运行容器
-    user: "0:0"
+    # 镜像默认以非 root 用户 node(UID 1000) 运行，确保 ./bridge-data 对 1000 可写即可；
+    # 若 NAS 目录属主固定为 root 且无法 chown，可按需添加 user: "0:0"
     ports:
       - "8099:8099"
     environment:
@@ -55,7 +55,6 @@ services:
 
 ```bash
 docker run -d --name zmusic-bridge --restart unless-stopped \
-  --user 0:0 \
   -p 8099:8099 \
   -e ADMIN_TOKEN='请替换为自定义强口令' \
   -v "$(pwd)/bridge-data:/data" \
@@ -88,8 +87,8 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 
 - 标签：`2.1.0`（与微应用版本对应，推荐固定使用）、`2.1`、`latest`（跟随最新发布）；
 - 架构：`linux/amd64`、`linux/arm64`（由 GitHub Actions 自动构建并推送至 GitHub Container Registry）；
-- 镜像默认以非 root 用户 `node`（UID 1000）运行，内置 `HEALTHCHECK`（每 30 秒访问容器内管理页）；在极空间等 NAS 上因宿主机挂载目录属主为 root，compose 已显式 `user: "0:0"`（否则启动即报 `EACCES ... /data/.state.json`）。若宿主机目录已 `chown 1000:1000`，可删掉 `user: "0:0"` 改回非 root；
-- 镜像已内置 `ffmpeg`（`apk add ffmpeg`），仅用于中途投放与单文件多章节的按需切片，从头播放与切歌不调用它。
+- 镜像默认以非 root 用户 `node`（UID 1000）运行，内置 `HEALTHCHECK`（每 30 秒访问容器内管理页）。宿主机挂载目录需对 UID 1000 可写；若某些 NAS 自动创建的目录属主固定为 root 且无法调整属主，可在 compose 中按需添加 `user: "0:0"`；
+- 镜像已内置静态编译的精简音频版 `ffmpeg`（覆盖 FLAC / MP3 / M4A / M4B / WAV / OGG / APE / WMA 等常见音乐格式），仅用于中途投放与单文件多章节的按需切片，从头播放与切歌不调用它。
 
 ---
 
@@ -199,7 +198,7 @@ npm start       # 默认监听 8099，数据目录 ./data
 | 卡片提示「当前桥接服务不支持从播放位置中途投放：请升级桥接服务到 2.1.0」 | 桥接仍是 2.0.0 或更早版本，不支持按需切片；升级桥接镜像到 `2.1.0`，或先回到曲目开头再投放 |
 | 卡片提示「桥接服务缺少 ffmpeg，无法从原位置续播，已改为从头播放」 | 桥接 2.1.0 容器缺少 ffmpeg（例如自行构建未安装）；换用官方镜像，或自行在镜像中安装 ffmpeg 后重启 |
 | 自签名 HTTPS 媒体库无法回源 | 在桥接管理页「HTTPS 证书校验例外」填入该主机名（仅对该主机放宽校验） |
-| 容器反复重启，日志报 `EACCES: permission denied, open '/data/.state.json...'` | 宿主机挂载目录属主为 root 而容器以 node(1000) 运行：在 compose 里加 `user: "0:0"`（本仓库 compose 已带），或对挂载目录执行 `chown -R 1000:1000` |
+| 容器反复重启，日志报 `EACCES: permission denied, open '/data/.state.json...'` | 宿主机挂载目录对容器默认用户 node(1000) 不可写：执行 `chown -R 1000:1000 <挂载目录>`；若无法调整目录属主，可在 compose 中按需添加 `user: "0:0"` |
 | 卡片上找不到 MI 图标 | 需要在「小爱音箱投放（可选）」中勾选「启用投放到小爱音箱」并保存 |
 
 ---

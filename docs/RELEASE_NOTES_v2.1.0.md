@@ -133,4 +133,4 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music and native Audiobookshelf 
 - 能力接口：`GET /api/health` 返回 `features: ['session-v1','stream-v2','slice-ffmpeg']`（ffmpeg 不可用时不含 `slice-ffmpeg`）
 - 新增环境变量：`ZMUSIC_SLICE_AUDIO=auto|copy|flac|mp3`（默认 `auto`）、`FFMPEG_PATH`（默认 `ffmpeg`）
 - 自测：`cd bridge && npm test`（30 个自动化用例，30/30 通过）
-- 极空间实测（2027-01-02，Z4Pro+）：按 `nas-compose.yml` 创建项目，镜像拉取、启动、健康检查均正常，`/api/health` 返回 `{"version":"2.1.0","features":["session-v1","stream-v2","slice-ffmpeg"]}`；实测发现 NAS 挂载目录属主为 root，需保留 `user: "0:0"`（compose 与 README 已更新）
+- 挂载目录权限：容器默认以非 root 用户 `node`(UID 1000) 运行，挂载目录需对 1000 可写；若 NAS 自动创建的目录属主固定为 root 且无法调整，可在 compose 中按需添加 `user: "0:0"`

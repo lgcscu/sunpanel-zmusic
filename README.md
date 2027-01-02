@@ -93,7 +93,8 @@ services:
     image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
-    user: "0:0"          # NAS 挂载目录属主为 root，需以 root 运行写入 /data
+    # 镜像默认以非 root 用户 node(UID 1000) 运行，确保 ./bridge-data 对 1000 可写即可；
+    # 若宿主机自动创建的目录属主为 root 且无法 chown，可按需添加 user: "0:0"
     ports:
       - "8099:8099"
     environment:
@@ -106,7 +107,7 @@ services:
       - no-new-privileges:true
 ```
 
-1. 在 NAS 上新建目录，保存上面的 `docker-compose.yml`，同目录 `.env` 写一行 `ADMIN_TOKEN=你的管理口令`，执行 `docker compose up -d`。
+1. 在 NAS 上新建目录，保存上面的 `docker-compose.yml`，同目录 `.env` 写一行 `ADMIN_TOKEN=你的管理口令`，执行 `docker compose up -d`。若 NAS 的 Compose 界面不支持 `.env` 变量插值，改用 [`bridge/nas-compose.yml`](bridge/nas-compose.yml) 直接填写强口令；不设置 `ADMIN_TOKEN` 也可启动，首次启动会随机生成口令写入挂载目录的 `first-admin-token.txt`。
 2. 浏览器打开 `http://NAS地址:8099`，输入管理口令，按页面提示用米家扫码登录并选择音箱，记下页面显示的音箱拉流地址。
 3. 微应用设置页填「桥接服务地址」与「管理口令」，点「刷新音箱设备」选中音箱（会标注离线设备）后保存。
 4. 卡片右上角出现 MI 图标，点一下投放；投放中图标旋转，再点切回本机播放。
