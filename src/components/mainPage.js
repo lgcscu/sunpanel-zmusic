@@ -2067,8 +2067,9 @@ export class MainPage extends SunPanelPageElement {
             </div>
             ${this.playback.config?.speaker?.enabled
     ? html`<button
-                class="round speaker ${this.playback.speakerMode ? 'active' : ''}"
-                title=${this.playback.speakerMode ? '切回本机播放' : '投放到小爱音箱'}
+                class="round speaker ${this.playback.speakerMode ? 'active casting' : ''}"
+                title=${this.t('WIDGET_SPEAKER_ON')}
+                aria-label=${this.t('WIDGET_SPEAKER_ON')}
                 @click=${() => this._toggleSpeaker()}
               >
                 ${ICON_SPEAKER}
@@ -3077,6 +3078,14 @@ export class MainPage extends SunPanelPageElement {
           .page.dark .round.speaker.active {
             color: #93c5fd;
             background: rgba(147, 197, 253, 0.16);
+          }
+          /* 音箱播放渠道：图标持续旋转标识当前渠道 */
+          .round.speaker.casting svg {
+            animation: zm-page-spin 2.6s linear infinite;
+          }
+          @keyframes zm-page-spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
           }
           .timer-chip {
             font-size: 11px;

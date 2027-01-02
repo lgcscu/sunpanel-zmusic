@@ -12,15 +12,26 @@ import { decryptSecrets, encryptSecrets } from './secret-store.js';
 export const CLIENT_NAME = 'sunpanel-zmusic';
 export const API_VERSION = '1.16.1';
 export const CONFIG_NODE = 'config';
+/** 全局账户键：三库凭据/地址与小爱音箱设置只存一份，所有卡片与内外网入口共享 */
 export const CONFIG_KEY = 'zmusic';
+export const CARD_CONFIG_PREFIX = `${CONFIG_KEY}:widget:`;
+export const ACCOUNT_SCHEMA_VERSION = 2;
 
-/** 按卡片分片的数据节点 key；无 widgetId 时沿用旧全局 key，确保已安装卡片无缝升级 */
+/** 卡片数据节点 key；只存外观、默认槽位与卡片偏好，不存账号密码与地址 */
 export function configKeyFor(widgetId) {
   return widgetId && widgetId !== '__default__'
-    ? `${CONFIG_KEY}:widget:${widgetId}`
+    ? `${CARD_CONFIG_PREFIX}${widgetId}`
     : CONFIG_KEY;
 }
 export const LIBRARY_SLOTS = ['lib1', 'lib2', 'lib3'];
+const CARD_FIELDS = [
+  'activeLibrary', 'showCover', 'showControls', 'coverStyle', 'showLyrics', 'showFavorite',
+  'cardTone', 'cardRadius', 'controlsMode', 'brandIcon', 'cardSolidColor', 'cardSolidOpacity',
+  'connectionCollapsed', 'speakerCollapsed',
+];
+const CARD_LIBRARY_PREFS = ['showLyrics', 'absSkipSeconds'];
+const ACCOUNT_LIBRARY_FIELDS = ['type', 'apiBase', 'streamBase', 'username', 'password', 'token'];
+const ACCOUNT_SPEAKER_FIELDS = ['enabled', 'bridgeUrl', 'bridgeToken', 'deviceId'];
 /** 有声书快退/快进步长范围（秒）：15–90 秒内可设任意整数 */
 export const ABS_SKIP_MIN = 15;
 export const ABS_SKIP_MAX = 90;
@@ -233,24 +244,298 @@ export function normalizeBase(value) {
   return base;
 }
 
-/**
- * 配置内存缓存：按卡片 key 分片，页面与卡片共用同一模块实例时，
- * 设置页打开、卡片初始化与保存后回读直接命中内存，不必反复跨平台桥读取 dataNode 并重复解密。
- */
-const configCache = new Map();
+/* ------------------------------------------------------------------ */
+/* 配置分层：全局账户层 + 卡片层                                         */
+/* - 全局 zmusic：三库凭据/地址、小爱音箱设置；同一 micro_app_id 的所有卡片与内外网入口共用；
+ * - 卡片 zmusic:widget:<widgetId>：外观、默认槽位、歌词/快进步长等仅本卡片的偏好。
+ * ------------------------------------------------------------------ */
+
+const accountCache = { value: null, promise: null };
+const cardCache = new Map();
+const composedCache = new Map();
+const migratedApis = new WeakSet();
+const migrationTasks = new WeakMap();
+const knownWidgetIds = new Set();
+
+function normalizeAccount(raw) {
+  const libraries = {};
+  LIBRARY_SLOTS.forEach((slot) => {
+    const lib = raw?.libraries?.[slot] || {};
+    const normalized = normalizeLibrary(lib, LIBRARY_SLOT_DEFAULTS[slot]);
+    libraries[slot] = {
+      ...DEFAULT_LIBRARY,
+      ...normalized,
+      type: LIBRARY_SLOT_DEFAULTS[slot].type,
+    };
+    delete libraries[slot].showLyrics;
+    delete libraries[slot].absSkipSeconds;
+  });
+  return {
+    schemaVersion: ACCOUNT_SCHEMA_VERSION,
+    libraries,
+    speaker: {
+      ...DEFAULT_CONFIG.speaker,
+      ...(raw?.speaker && typeof raw.speaker === 'object' ? raw.speaker : {}),
+    },
+  };
+}
+
+function normalizeCard(raw) {
+  const card = {};
+  if (raw && typeof raw === 'object') {
+    CARD_FIELDS.forEach((field) => {
+      if (raw[field] !== undefined) card[field] = raw[field];
+    });
+  }
+  const libraryPrefs = {};
+  LIBRARY_SLOTS.forEach((slot) => { libraryPrefs[slot] = {}; });
+  const collectPrefs = (slot, source) => {
+    if (!source || typeof source !== 'object') return;
+    CARD_LIBRARY_PREFS.forEach((field) => {
+      if (source[field] !== undefined && libraryPrefs[slot][field] === undefined) {
+        libraryPrefs[slot][field] = source[field];
+      }
+    });
+  };
+  if (raw?.libraryPrefs && typeof raw.libraryPrefs === 'object') {
+    LIBRARY_SLOTS.forEach((slot) => collectPrefs(slot, raw.libraryPrefs[slot]));
+  }
+  // 兼容尚未迁移的旧卡片键：歌词开关与有声书快进步长原本保存在 libraries[slot]
+  if (raw?.libraries && typeof raw.libraries === 'object') {
+    LIBRARY_SLOTS.forEach((slot) => collectPrefs(slot, raw.libraries[slot]));
+  }
+  card.libraryPrefs = libraryPrefs;
+  return card;
+}
+
+function composeConfig(account, card) {
+  const libraries = {};
+  LIBRARY_SLOTS.forEach((slot) => {
+    libraries[slot] = normalizeLibrary(
+      { ...(account?.libraries?.[slot] || {}), ...(card?.libraryPrefs?.[slot] || {}) },
+      LIBRARY_SLOT_DEFAULTS[slot],
+    );
+  });
+  const raw = {
+    ...DEFAULT_CONFIG,
+    ...(card || {}),
+    libraries,
+    speaker: { ...DEFAULT_CONFIG.speaker, ...(account?.speaker || {}) },
+  };
+  delete raw.libraryPrefs;
+  return normalizeConfig(raw);
+}
+
+function splitConfig(config) {
+  const src = normalizeConfig(config);
+  const libraries = {};
+  const libraryPrefs = {};
+  LIBRARY_SLOTS.forEach((slot) => {
+    const lib = src.libraries[slot] || {};
+    libraries[slot] = { type: LIBRARY_SLOT_DEFAULTS[slot].type };
+    libraryPrefs[slot] = {};
+    ACCOUNT_LIBRARY_FIELDS.forEach((field) => {
+      if (lib[field] !== undefined) libraries[slot][field] = lib[field];
+    });
+    CARD_LIBRARY_PREFS.forEach((field) => {
+      if (lib[field] !== undefined) libraryPrefs[slot][field] = lib[field];
+    });
+  });
+  const speaker = {};
+  ACCOUNT_SPEAKER_FIELDS.forEach((field) => {
+    speaker[field] = src.speaker?.[field] ?? DEFAULT_CONFIG.speaker[field];
+  });
+  const card = { libraryPrefs };
+  CARD_FIELDS.forEach((field) => {
+    if (src[field] !== undefined) card[field] = src[field];
+  });
+  return {
+    account: { schemaVersion: ACCOUNT_SCHEMA_VERSION, libraries, speaker },
+    card,
+  };
+}
+
+function accountFingerprint(account) {
+  return JSON.stringify([
+    LIBRARY_SLOTS.map((slot) => ACCOUNT_LIBRARY_FIELDS.map((field) => account?.libraries?.[slot]?.[field] ?? '')),
+    ACCOUNT_SPEAKER_FIELDS.map((field) => account?.speaker?.[field] ?? ''),
+  ]);
+}
+
+function cardHasContent(card) {
+  return CARD_FIELDS.some((field) => card[field] !== undefined)
+    || LIBRARY_SLOTS.some((slot) => Object.keys(card.libraryPrefs?.[slot] || {}).length > 0);
+}
+
+function hasAccountContent(data) {
+  if (!data || typeof data !== 'object') return false;
+  const hasLibrary = LIBRARY_SLOTS.some((slot) => {
+    const lib = data.libraries?.[slot] || (slot === 'lib1' ? data : {});
+    return isConfigured(lib) || Boolean(lib.apiBase);
+  });
+  return hasLibrary || Boolean(data.speaker?.bridgeUrl || data.speaker?.bridgeToken);
+}
+
+function legacyCandidateKeys(widgetId) {
+  const keys = new Set([CONFIG_KEY]);
+  if (widgetId && widgetId !== '__default__') {
+    knownWidgetIds.add(String(widgetId));
+    keys.add(configKeyFor(widgetId));
+  }
+  knownWidgetIds.forEach((id) => keys.add(`${CARD_CONFIG_PREFIX}${id}`));
+  const numeric = Number(widgetId);
+  // Sun-Panel item_card.id 通常是连续正整数：首次迁移无 widgetId 时批量探测常见范围，
+  // 有 widgetId 时围绕当前卡片扩展，确保一次 getByKeys 就能找到全部旧分片
+  const from = Number.isInteger(numeric) && numeric > 0 ? Math.max(1, numeric - 60) : 1;
+  const to = Number.isInteger(numeric) && numeric > 0 ? numeric + 60 : 300;
+  for (let id = from; id <= to; id += 1) {
+    keys.add(`${CARD_CONFIG_PREFIX}${id}`);
+  }
+  return Array.from(keys);
+}
+
+async function readRaw(api, key) {
+  if (!api?.dataNode?.user?.getByKey) return null;
+  try {
+    const raw = await api.dataNode.user.getByKey(CONFIG_NODE, key);
+    return raw && typeof raw === 'object' ? await decryptSecrets(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readRawBatch(api, keys) {
+  const result = {};
+  if (!api?.dataNode?.user) return result;
+  if (typeof api.dataNode.user.getByKeys === 'function') {
+    try {
+      const map = await api.dataNode.user.getByKeys(CONFIG_NODE, keys);
+      for (const key of keys) {
+        const raw = map?.[key];
+        if (raw && typeof raw === 'object') {
+          try { result[key] = await decryptSecrets(raw); } catch { /* 损坏的旧片忽略 */ }
+        }
+      }
+      return result;
+    } catch {
+      // 平台不支持批量读取时逐个回退
+    }
+  }
+  for (const key of keys) {
+    const raw = await readRaw(api, key);
+    if (raw) result[key] = raw;
+  }
+  return result;
+}
+
+function accountScore(data) {
+  if (!data || typeof data !== 'object') return 0;
+  let score = 0;
+  LIBRARY_SLOTS.forEach((slot) => {
+    const lib = data.libraries?.[slot] || (slot === 'lib1' ? data : {});
+    if (isConfigured(normalizeLibrary(lib, LIBRARY_SLOT_DEFAULTS[slot]))) score += 10;
+    if (normalizeBase(lib.apiBase)) score += 1;
+  });
+  if (data.speaker?.bridgeToken) score += 4;
+  if (data.speaker?.bridgeUrl) score += 1;
+  return score;
+}
+
+/** 一次性迁移：从内容最完整的旧卡片配置合并到全局 zmusic，并把每个卡片键裁剪为卡片层字段 */
+async function migrateLegacyConfig(api, widgetId) {
+  const keys = legacyCandidateKeys(widgetId);
+  const raws = await readRawBatch(api, keys);
+  const globalRaw = raws[CONFIG_KEY];
+  const legacyEntries = Object.entries(raws)
+    .filter(([key, value]) => key.startsWith(CARD_CONFIG_PREFIX) && value && typeof value === 'object');
+  const needsLegacyScan = legacyEntries.some(([, value]) => hasAccountContent(value));
+
+  if (globalRaw?.schemaVersion === ACCOUNT_SCHEMA_VERSION && !needsLegacyScan) {
+    accountCache.value = normalizeAccount(globalRaw);
+    return;
+  }
+
+  const sources = [globalRaw, ...legacyEntries.map(([, value]) => value)]
+    .filter((value) => value && typeof value === 'object')
+    .sort((a, b) => accountScore(b) - accountScore(a));
+
+  const libraries = {};
+  LIBRARY_SLOTS.forEach((slot) => {
+    let picked = normalizeLibrary(null, LIBRARY_SLOT_DEFAULTS[slot]);
+    for (const source of sources) {
+      const candidate = normalizeLibrary(source.libraries?.[slot] || (slot === 'lib1' ? source : {}), LIBRARY_SLOT_DEFAULTS[slot]);
+      if (isConfigured(candidate)) { picked = candidate; break; }
+      if (!normalizeBase(picked.apiBase) && normalizeBase(candidate.apiBase)) picked = candidate;
+    }
+    libraries[slot] = picked;
+  });
+  const speaker = { ...DEFAULT_CONFIG.speaker };
+  for (const source of sources) {
+    const s = source.speaker && typeof source.speaker === 'object' ? source.speaker : {};
+    ACCOUNT_SPEAKER_FIELDS.forEach((field) => {
+      if (!speaker[field] && s[field]) speaker[field] = s[field];
+    });
+  }
+  const account = normalizeAccount({ libraries, speaker });
+
+  if (hasAccountContent(account)) {
+    await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, await encryptSecrets(account));
+  }
+  accountCache.value = account;
+  accountCache.promise = null;
+
+  // 清理旧卡片分片里的账号密码与地址：有卡片层内容则保留精简副本，否则直接删除
+  for (const [key, value] of legacyEntries) {
+    const card = normalizeCard(value);
+    try {
+      if (cardHasContent(card)) {
+        await api.dataNode.user.setByKey(CONFIG_NODE, key, await encryptSecrets(card));
+      } else {
+        await api.dataNode.user.delByKey?.(CONFIG_NODE, key);
+      }
+    } catch {
+      // 单个分片清理失败不阻塞其余迁移
+    }
+  }
+  cardCache.clear();
+  composedCache.clear();
+}
+
+function ensureMigrated(api, widgetId) {
+  if (!api?.dataNode?.user) return Promise.resolve();
+  if (migratedApis.has(api)) {
+    if (widgetId && widgetId !== '__default__') knownWidgetIds.add(String(widgetId));
+    return Promise.resolve();
+  }
+  let task = migrationTasks.get(api);
+  if (!task) {
+    task = migrateLegacyConfig(api, widgetId).then(
+      () => { migratedApis.add(api); migrationTasks.delete(api); },
+      (error) => { migrationTasks.delete(api); throw error; },
+    );
+    migrationTasks.set(api, task);
+  }
+  return task;
+}
 
 /** 同步取已缓存的明文配置（用于卡片交互时立即切换生效连接） */
 export function peekConfigCache(widgetId = '') {
-  return configCache.get(configKeyFor(widgetId))?.value || null;
+  const key = configKeyFor(widgetId);
+  if (composedCache.has(key)) return composedCache.get(key);
+  // 卡片层尚未读取时必须返回 null，让调用方走 loadConfig 读取该卡片自己的默认槽位
+  if (accountCache.value && cardCache.has(widgetId)) {
+    return composeConfig(accountCache.value, cardCache.get(widgetId).value);
+  }
+  return null;
 }
 
-/** 判断指定卡片是否已独立保存过配置（区别于继承全局模板） */
+/** 判断指定卡片是否已独立保存过卡片层配置 */
 export async function hasWidgetConfig(api, widgetId = '') {
   const key = configKeyFor(widgetId);
-  if (!api?.dataNode || !widgetId || key === CONFIG_KEY) return false;
+  if (!api?.dataNode?.user || !widgetId || key === CONFIG_KEY) return false;
   try {
     const raw = await api.dataNode.user.getByKey(CONFIG_NODE, key);
-    return Boolean(raw && typeof raw === 'object');
+    return Boolean(raw && typeof raw === 'object' && cardHasContent(normalizeCard(await decryptSecrets(raw))));
   } catch {
     return false;
   }
@@ -258,57 +543,84 @@ export async function hasWidgetConfig(api, widgetId = '') {
 
 /** 缓存已保存/已读取的明文配置（调用方传入的配置应为独立副本） */
 export function primeConfigCache(config, widgetId = '') {
-  const next = config && typeof config === 'object' ? normalizeConfig(config) : null;
-  const key = configKeyFor(widgetId);
-  if (next) configCache.set(key, { value: next, promise: null });
-  else configCache.delete(key);
-  return next;
+  if (!config || typeof config !== 'object') {
+    if (widgetId) { cardCache.delete(widgetId); composedCache.delete(configKeyFor(widgetId)); }
+    return null;
+  }
+  const { account, card } = splitConfig(config);
+  accountCache.value = account;
+  if (widgetId && widgetId !== '__default__') cardCache.set(widgetId, { value: card, promise: null });
+  const composed = normalizeConfig(config);
+  composedCache.set(configKeyFor(widgetId), composed);
+  return composed;
 }
 
-export function loadConfig(api, widgetId = '') {
-  if (!api || !api.dataNode) return Promise.resolve(null);
-  const key = configKeyFor(widgetId);
-  const cached = configCache.get(key);
-  if (cached?.value) return Promise.resolve(cached.value);
-  if (cached?.promise) return cached.promise;
-  const promise = (async () => {
-    try {
-      let raw = await api.dataNode.user.getByKey(CONFIG_NODE, key);
-      // 卡片尚未独立保存过：继承旧全局 zmusic 作为默认模板，不改写旧数据
-      if ((!raw || typeof raw !== 'object') && key !== CONFIG_KEY) {
-        raw = await api.dataNode.user.getByKey(CONFIG_NODE, CONFIG_KEY);
-      }
-      if (!raw || typeof raw !== 'object') return null;
-      // 密文 → 明文：兼容旧版明文配置（无加密前缀时原样返回）
-      const config = normalizeConfig(await decryptSecrets(raw));
-      configCache.set(key, { value: config, promise: null });
-      return config;
-    } catch (error) {
-      console.warn('[zmusic] 读取配置失败', error);
-      return null;
-    }
-  })();
-  configCache.set(key, { value: null, promise });
-  promise.then(
-    () => {
-      const entry = configCache.get(key);
-      if (entry?.promise === promise) entry.promise = null;
-    },
-    () => {
-      const entry = configCache.get(key);
-      if (entry?.promise === promise) entry.promise = null;
-    },
-  );
+/** 读取全局账户层配置（三库凭据/地址与音箱设置） */
+export async function loadAccountConfig(api) {
+  if (!api?.dataNode?.user) return normalizeAccount({});
+  await ensureMigrated(api, '');
+  if (accountCache.value) return accountCache.value;
+  if (accountCache.promise) return accountCache.promise;
+  const promise = readRaw(api, CONFIG_KEY).then((raw) => {
+    const account = normalizeAccount(raw);
+    accountCache.value = account;
+    accountCache.promise = null;
+    return account;
+  });
+  accountCache.promise = promise;
   return promise;
 }
 
+/** 读取卡片层配置（外观、默认槽位、歌词/快进步长） */
+export async function loadCardConfig(api, widgetId = '') {
+  await ensureMigrated(api, widgetId);
+  if (!widgetId || widgetId === '__default__') return normalizeCard({});
+  const cached = cardCache.get(widgetId);
+  if (cached?.value) return cached.value;
+  if (cached?.promise) return cached.promise;
+  const promise = readRaw(api, configKeyFor(widgetId)).then((raw) => {
+    const card = normalizeCard(raw);
+    cardCache.set(widgetId, { value: card, promise: null });
+    return card;
+  });
+  cardCache.set(widgetId, { value: null, promise });
+  return promise;
+}
+
+/** 读取完整配置：全局账户层 + 指定卡片层合成，形状与原配置完全一致 */
+export async function loadConfig(api, widgetId = '') {
+  if (!api || !api.dataNode) return null;
+  const [account, card] = await Promise.all([
+    loadAccountConfig(api),
+    loadCardConfig(api, widgetId),
+  ]);
+  const composed = composeConfig(account, card);
+  composedCache.set(configKeyFor(widgetId), composed);
+  return composed;
+}
+
+/**
+ * 保存配置：账户层写入全局 zmusic，卡片层写入当前卡片键。
+ * 仅外观/卡片偏好变化时不改写全局键，避免多卡片互相覆盖凭据。
+ */
 export async function saveConfig(api, config, widgetId = '') {
   if (!api || !api.dataNode) throw new Error('平台数据节点不可用');
-  // 明文 → 密文：只加密密码与 API 密钥，地址 / 账号等仍可直接在配置页展示
-  const normalized = normalizeConfig(config);
-  const stored = await encryptSecrets(normalized);
-  await api.dataNode.user.setByKey(CONFIG_NODE, configKeyFor(widgetId), stored);
-  primeConfigCache(normalized, widgetId);
+  await ensureMigrated(api, widgetId);
+  const { account, card } = splitConfig(config);
+  const hasAccount = hasAccountContent(account);
+  const accountChanged = hasAccount
+    && accountFingerprint(account) !== accountFingerprint(accountCache.value);
+  if (accountChanged) {
+    await api.dataNode.user.setByKey(CONFIG_NODE, CONFIG_KEY, await encryptSecrets(account));
+    accountCache.value = account;
+  }
+  if (widgetId && widgetId !== '__default__') {
+    await api.dataNode.user.setByKey(CONFIG_NODE, configKeyFor(widgetId), await encryptSecrets(card));
+    cardCache.set(widgetId, { value: card, promise: null });
+  }
+  const composed = normalizeConfig(config);
+  composedCache.set(configKeyFor(widgetId), composed);
+  return { accountChanged, key: configKeyFor(widgetId) };
 }
 
 export function isConfigured(config) {

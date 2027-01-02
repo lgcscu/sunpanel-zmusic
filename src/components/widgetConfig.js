@@ -6,6 +6,7 @@ import {
   subsonicCall,
   isConfigured,
   normalizeConfig,
+  normalizeBase,
   LIBRARY_SLOTS,
   ABS_SKIP_MIN,
   ABS_SKIP_MAX,
@@ -25,6 +26,9 @@ import {
 const EMPTY_CONFIG = normalizeConfig({});
 const emptyStatus = () => ({ lib1: 'idle', lib2: 'idle', lib3: 'idle' });
 const emptyMessages = () => ({ lib1: '', lib2: '', lib3: '' });
+
+/** Sun-Panel 服务端 template proxy 的 TLS 证书信任错误：与浏览器/桥接能否播放无关 */
+const PROXY_CERT_ERROR = /x509:|certificate signed by unknown authority|failed to verify certificate|unable to verify the first certificate|self[- ]signed certificate/i;
 
 /** 纯色 + 不透明度百分比 → rgba()，供配置页预览使用 */
 function rgbaWithOpacity(hex, opacity) {
@@ -217,6 +221,32 @@ export class WidgetConfig extends SunPanelPageElement {
     `;
   }
 
+  /** 连接失败时按具体媒体库、具体地址与错误类型给出可操作提示 */
+  _connectionErrorText(error, slot, addressName) {
+    const name = `${this.t('CFG_LIBRARY_TITLE')} ${LIBRARY_SLOTS.indexOf(slot) + 1}`;
+    const raw = String(error?.message || error || '连接失败');
+    if (PROXY_CERT_ERROR.test(raw)) {
+      return `${name} 服务地址证书不受 Sun-Panel 服务端信任：请把 CA 加入 Sun-Panel 容器信任根，或改用受信任证书 / 内网 HTTP 地址`;
+    }
+    if (/Client sent an HTTP request to an HTTPS server/i.test(raw)) {
+      return `${name} ${addressName}协议错配：该端口要求 HTTPS，请把地址改为 https:// 开头`;
+    }
+    if (/\b400\b/i.test(raw)) {
+      return `${name} ${addressName}请求被拒绝（HTTP 400）：请检查地址与反代配置`;
+    }
+    if (error?.subsonicCode === 40 || error?.subsonicCode === 41
+      || /账号或密码错误|401|Unauthorized|API 密钥/i.test(raw)) {
+      return `${name} ${addressName}认证失败：请检查账号密码或 API 密钥`;
+    }
+    if (/\b403\b|权限/i.test(raw)) {
+      return `${name} ${addressName}访问被拒绝（403）：请检查凭据与反代访问规则`;
+    }
+    if (/\b404\b/i.test(raw)) {
+      return `${name} ${addressName}不存在（404）：请检查地址与端口`;
+    }
+    return `${name} ${addressName}连接失败：${raw}`;
+  }
+
   async _testConnection(slot) {
     this.testStatus = { ...this.testStatus, [slot]: 'testing' };
     this.testMessages = { ...this.testMessages, [slot]: '' };
@@ -228,12 +258,39 @@ export class WidgetConfig extends SunPanelPageElement {
           ? '请填写服务地址和 API 密钥'
           : '请填写服务地址、账号和密码');
       }
-      if (library.type === 'audiobookshelf') {
-        const user = await absTestConnection(this.spCtx.api, library);
-        this.testMessages = { ...this.testMessages, [slot]: `已连接：${user.username || user.userId}` };
-      } else {
-        await subsonicCall(this.spCtx.api, library, 'ping');
+      const apiBase = normalizeBase(library.apiBase);
+      const streamBase = normalizeBase(library.streamBase);
+      const testWith = async (base, addressName) => {
+        const probe = { ...library, apiBase: base, streamBase: '' };
+        try {
+          if (library.type === 'audiobookshelf') return await absTestConnection(this.spCtx.api, probe);
+          return await subsonicCall(this.spCtx.api, probe, 'ping');
+        } catch (error) {
+          const wrapped = new Error(this._connectionErrorText(error, slot, addressName));
+          wrapped.isCertTrustError = PROXY_CERT_ERROR.test(String(error?.message || error || ''));
+          throw wrapped;
+        }
+      };
+      // 只填服务地址时测一次；填了播放地址（streamBase）且与 apiBase 不同则再测一次
+      const user = await testWith(apiBase, '服务地址');
+      let streamNote = '';
+      if (streamBase && streamBase !== apiBase) {
+        try {
+          await testWith(streamBase, '播放地址');
+          streamNote = '播放地址已连通';
+        } catch (error) {
+          // 播放地址由浏览器/音箱直连，服务端证书链不参与播放；
+          // 出现 x509 说明该 HTTPS 端口已应答，只测连通性不验证书链。
+          if (!error?.isCertTrustError) throw error;
+          streamNote = '播放地址 HTTPS 端口可达';
+        }
       }
+      this.testMessages = {
+        ...this.testMessages,
+        [slot]: library.type === 'audiobookshelf'
+          ? `${user.username || user.userId}${streamNote ? `，${streamNote}` : ''}`
+          : streamNote,
+      };
       this.testStatus = { ...this.testStatus, [slot]: 'ok' };
     } catch (error) {
       this.testStatus = { ...this.testStatus, [slot]: 'fail' };
@@ -262,7 +319,7 @@ export class WidgetConfig extends SunPanelPageElement {
       const form = normalizeConfig({ ...this.form, connectionCollapsed: collapsed, speakerCollapsed });
       // 先同步切换卡片，等浏览器实际绘制出新状态后再写入平台存储
       // （平台数据保存可能短暂阻塞主线程：单帧 rAF 在绘制前就会恢复执行，需等第二帧）
-      const refreshPromise = player.refreshConfig(form, this._widgetId);
+      const refreshPromise = player.applySettings(form, this._widgetId);
       await new Promise((resolve) => {
         const timer = this.spCtx?.api?.timer;
         let settled = false;
@@ -327,7 +384,7 @@ export class WidgetConfig extends SunPanelPageElement {
       // 持久化失败时将卡片恢复为平台已保存的配置，避免界面与存储不一致
       try {
         const persisted = await loadConfig(this.spCtx?.api, this._widgetId);
-        if (persisted) await player.refreshConfig(persisted, this._widgetId);
+        if (persisted) await player.applySettings(persisted, this._widgetId);
       } catch {
         // 回滚失败不影响错误提示
       }
@@ -626,6 +683,7 @@ export class WidgetConfig extends SunPanelPageElement {
         <div class="summary-row">
           <span class="summary-icon">▸</span>
           <span class="summary-title">${this.t('CFG_SECTION_CONNECTION')}</span>
+          <span class="scope-badge">全局共享 · 只填一次</span>
           <span class="summary-value">
             ${this.t('CFG_LIBRARY_TITLE')} ${name} · ${active.apiBase || this.t('CFG_NOT_CONFIGURED')}
           </span>
@@ -651,6 +709,7 @@ export class WidgetConfig extends SunPanelPageElement {
     return html`<section>
       <div class="section-head">
         <h2>${this.t('CFG_SECTION_CONNECTION')}</h2>
+        <span class="scope-badge">全局共享 · 所有卡片与内外网入口共用</span>
         <button type="button" class="collapse-btn" @click=${() => { this.connectionsExpanded = false; this.requestUpdate(); }}>
           ${this.t('CFG_BTN_COLLAPSE')}
         </button>
@@ -699,6 +758,7 @@ export class WidgetConfig extends SunPanelPageElement {
         <div class="summary-row">
           <span class="summary-icon">▸</span>
           <span class="summary-title">小爱音箱投放（可选）</span>
+          <span class="scope-badge">全局共享 · 只填一次</span>
           <span class="summary-value">${summary}</span>
           <button type="button" class="expand-btn" @click=${() => {
     this.speakerExpanded = true;
@@ -717,6 +777,7 @@ export class WidgetConfig extends SunPanelPageElement {
     return html`<section>
       <div class="section-head">
         <h2>小爱音箱投放（可选）</h2>
+        <span class="scope-badge">全局共享 · 所有卡片共用</span>
         <button type="button" class="collapse-btn" @click=${() => { this.speakerExpanded = false; this.requestUpdate(); }}>
           ${this.t('CFG_BTN_COLLAPSE')}
         </button>
@@ -801,7 +862,13 @@ export class WidgetConfig extends SunPanelPageElement {
             background: var(--panel); border: 1px solid var(--line);
             border-radius: 10px; padding: 14px; margin-bottom: 12px;
           }
-          .section-head { display: flex; align-items: center; justify-content: space-between; }
+          .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+          .scope-badge {
+            font-size: 10px; color: #2563eb; background: rgba(37, 99, 235, 0.1);
+            border: 1px solid rgba(37, 99, 235, 0.2); padding: 2px 7px; border-radius: 999px;
+            white-space: nowrap; margin-right: auto;
+          }
+          .scope-badge.local { color: #7c3aed; background: rgba(124, 58, 237, 0.1); border-color: rgba(124, 58, 237, 0.2); }
           h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
           .section-head h2 { margin-bottom: 12px; }
           h2::before {
@@ -1041,7 +1108,10 @@ export class WidgetConfig extends SunPanelPageElement {
           ${this._speakerSection()}
 
           <section>
-            <h2>${this.t('CFG_SECTION_WIDGET')}</h2>
+            <div class="section-head">
+              <h2>${this.t('CFG_SECTION_WIDGET')}</h2>
+              <span class="scope-badge local">仅本卡片 · 不影响其它卡片播放</span>
+            </div>
             ${this._tonePreview()}
             <span class="sub-label">${this.t('CFG_LABEL_BRAND_ICON')}</span>
             ${this._brandIconGroup()}

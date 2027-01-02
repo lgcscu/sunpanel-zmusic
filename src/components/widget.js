@@ -1,7 +1,7 @@
 import { SunPanelWidgetElement } from '@sun-panel/micro-app';
 import { html, css, nothing } from 'lit';
 import * as player from '../lib/player.js';
-import { formatDuration, loadConfig, saveConfig, isConfigured, isAbsConfig } from '../lib/subsonic.js';
+import { formatDuration, loadConfig, saveConfig, peekConfigCache, isConfigured, isAbsConfig } from '../lib/subsonic.js';
 import { absGenericCover } from '../lib/audiobookshelf.js';
 import {
   MUSIC_ICON,
@@ -338,19 +338,18 @@ export class Widget extends SunPanelWidgetElement {
     this._widgetId = this.spCtx?.widgetInfo?.widgetId || '';
     this._cardConfig = null;
     this._absDefaultView = null;
-    this._syncDisplay(this.spCtx?.widgetInfo?.config, this.playback?.config);
+    this._syncDisplay(this.spCtx?.widgetInfo?.config, null);
     this._unsubscribe = player.subscribe((snapshot) => {
       const prevError = this.playback?.error || '';
       this.playback = snapshot;
       if (snapshot.error && snapshot.error !== prevError) this.dismissedPlaybackError = '';
-      // 仅响应本卡片（或旧版无 widgetId）的配置变更，避免其他卡片保存影响本卡外观
-      if (snapshot.configRevision !== this._configRevision
-        && (!this._widgetId || !snapshot.configWidgetId || snapshot.configWidgetId === this._widgetId)) {
+      // 任何卡片保存后都只刷新本卡自己的卡片层配置（内存缓存），
+      // 全局账户层更新会自动合入，不会把别的卡片的外观套到本卡上
+      if (snapshot.configRevision !== this._configRevision) {
         this._configRevision = snapshot.configRevision;
-        if (this._widgetId && snapshot.configWidgetId === this._widgetId) {
-          this._cardConfig = snapshot.config || this._cardConfig;
-        }
-        this._syncDisplay(snapshot.config || this.spCtx?.widgetInfo?.config, this._cardConfig);
+        const own = this._widgetId ? peekConfigCache(this._widgetId) : null;
+        if (own) this._cardConfig = own;
+        this._syncDisplay(this.spCtx?.widgetInfo?.config, this._cardConfig);
         this.requestUpdate();
       }
     });
@@ -413,7 +412,7 @@ export class Widget extends SunPanelWidgetElement {
 
   onWidgetInfoChanged(newWidgetInfo) {
     this._widgetId = newWidgetInfo?.widgetId || this._widgetId || '';
-    this._syncDisplay(newWidgetInfo?.config, this._cardConfig || this.playback?.config);
+    this._syncDisplay(newWidgetInfo?.config, this._cardConfig);
   }
 
   _syncDisplay(config, fallbackConfig = null) {
@@ -457,10 +456,9 @@ export class Widget extends SunPanelWidgetElement {
       || 'lib1';
   }
 
-  /** 本卡片自己的连接配置（不读取全局生效配置） */
+  /** 本卡片默认槽位的连接配置（全局账户层凭据 + 本卡偏好，不回退到当前播放槽位） */
   get _slotConfig() {
-    const slot = this._activeSlot;
-    return this._cardConfig?.libraries?.[slot] || this._cardConfig || null;
+    return this._cardConfig?.libraries?.[this._activeSlot] || null;
   }
 
   /** 当前媒体库是否开启歌词显示（音乐库 1 / 2 各自独立配置；有声书始终显示章节行） */
@@ -478,11 +476,10 @@ export class Widget extends SunPanelWidgetElement {
    */
   get _view() {
     const live = this.playback || {};
-    // 本卡与当前生效播放配置等价（同媒体库连接与槽位）也视为活跃，
-    // 避免多张同库卡片只有“最后一次点击”的那张显示播放态/音箱图标旋转
-    const active = Boolean(this._widgetId) && (live.configWidgetId === this._widgetId
-      || (live.config && this._cardConfig && player.samePlaybackConfig(this._cardConfig, live.config)));
-    const cfg = this._slotConfig || live.config || null;
+    // 同一媒体库槽位的所有卡片共同显示实时播放状态；其它槽位卡片只显示各自最近内容
+    const liveSlot = live.config?.activeLibrary || 'lib1';
+    const active = Boolean(this._widgetId) && Boolean(live.ready) && this._activeSlot === liveSlot;
+    const cfg = this._slotConfig || null;
     const libraryType = isAbsConfig(cfg) ? 'audiobookshelf' : 'subsonic';
     const idleLyrics = { status: 'idle', lines: [], songId: '' };
     if (active) return live;
@@ -495,6 +492,7 @@ export class Widget extends SunPanelWidgetElement {
         config: cfg,
         libraryType,
         playing: false,
+        error: '',
         lyrics: idleLyrics,
       };
     }
@@ -506,6 +504,7 @@ export class Widget extends SunPanelWidgetElement {
       duration: 0,
       source: null,
       playing: false,
+      error: '',
       lyrics: idleLyrics,
       config: cfg,
       libraryType,
@@ -529,7 +528,7 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   get _configured() {
-    return Boolean(this._slotConfig?.apiBase || this._view.config?.apiBase);
+    return Boolean(this._slotConfig && isConfigured(this._slotConfig));
   }
 
   /** 当前媒体库是否为 Audiobookshelf 官方 API */
@@ -1018,13 +1017,13 @@ export class Widget extends SunPanelWidgetElement {
   }
 
   _speakerButton() {
-    // 小爱音箱桥接配置保存在完整配置顶层（非单个媒体库槽位），优先读卡片分片配置
-    const speaker = this._cardConfig?.speaker || this._view.config?.speaker || this.playback?.config?.speaker;
+    // 小爱音箱桥接配置来自全局账户层，合入卡片读取的完整配置中
+    const speaker = this._cardConfig?.speaker || null;
     if (!speaker?.enabled) return nothing;
     const on = Boolean(this._view.speakerMode);
-    // 已投放到小米音箱且歌曲正在播放时，图标持续旋转示意正在播放
-    const casting = on && Boolean(this._view.playing);
-    const title = this.t(on ? 'WIDGET_SPEAKER_OFF' : 'WIDGET_SPEAKER_ON');
+    // 音箱播放渠道开启时图标持续旋转；未点击默认本地播放，其他按键不改变渠道
+    const casting = on;
+    const title = this.t('WIDGET_SPEAKER_ON');
     return html`<button
       class="head-btn mi ${on ? 'active' : ''} ${casting ? 'casting' : ''} ${this._speakerBusy ? 'pending' : ''}"
       title=${title}
@@ -4766,7 +4765,7 @@ export class Widget extends SunPanelWidgetElement {
     .head-btn.mi.active img.mi-icon {
       transform: none;
     }
-    /* 已投放小米音箱且正在播放：红色投放图标持续旋转 */
+    /* 音箱播放渠道：图标持续旋转 */
     .head-btn.mi.active.casting img.mi-icon {
       animation: zm-spin 2.6s linear infinite;
     }

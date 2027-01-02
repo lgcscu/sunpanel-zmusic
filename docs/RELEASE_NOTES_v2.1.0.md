@@ -88,6 +88,13 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music and native Audiobookshelf 
 - 镜像 `ghcr.io/lgcscu/zmusic-bridge:2.1.0`（amd64 / arm64），已内置 ffmpeg。
 - compose 只需把镜像标签改为 `2.1.0`，其余配置与 2.0.0 相同；`bridge/docker-compose.yml` 与 `bridge/nas-compose.yml` 已同步更新。
 
+**2.1.0 修订（同版本覆盖，2027-01-02 下午）**
+
+- 配置分层：三套媒体库地址与凭据、小爱音箱桥接设置统一保存在全局账户节点，同一账号的内网 / 外网入口与所有卡片共用；卡片节点只存外观与卡片偏好，旧配置自动迁移。
+- 连接失败提示细化：按具体媒体库、地址与原因（证书不受信任、HTTP/HTTPS 协议错配、400 / 401 / 403 / 404）给出可操作建议。
+- 音箱投放同步加固：所有写命令进串行队列（忙时合并最新期望），连续切歌、随便听听、切回本机与在途投放不再打架；卡片按桥接快照 `trackKey` 反向校准，过渡期显示音箱实际曲目；快照 `revision` 按会话分区，新会话不被旧序号挡住。
+- 播放渠道简化：默认本地播放，仅点 MI 图标切换「音箱播放 / 本地播放」，旋转即音箱播放；播放、暂停、切歌、进度、音量等其他按键均不改变渠道。投放失败不回退本机，会话结束 / 桥接断连等被动退出后，即使恢复连接也不自动音箱播放，避免夜间自动出声。
+
 ---
 
 ## 五、商店表单填写建议
@@ -109,8 +116,8 @@ ZMusic · Audiobooks for Sun-Panel V2: Subsonic music and native Audiobookshelf 
 ## 六、安装包校验值
 
 - 文件：`packages/lgcscu-zmusic-2.1.0.zip`
-- 大小：308,098 字节
-- SHA-256：`1ad116c552a5250b0c6590a20cbb4cf4eb748e7a9816e3f80099cb7b8dc5a6c4`
+- 大小：311,786 字节
+- SHA-256：`7d3d1f85ca13973b184bb73f3ce433535926ddefc515aaae43569c34821458da`
 - 包内文件：`app.json`、`icon.png`、`locales/en-US.json`、`locales/zh-CN.json`、`main.js`、`sun-panel-logo.png`
 
 ---
