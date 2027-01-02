@@ -100,8 +100,8 @@ unzip -p packages/lgcscu-zmusic-2.1.0.zip app.json
 - [x] `packages/lgcscu-zmusic-2.1.0.zip` 已生成且结构符合第 6 节。
 - [x] 产物无新增禁用标识符：`dist/main.js` 中 `XMLHttpRequest`、`axios`、`WebSocket`、`sendBeacon` 均为 0；唯一一处 `fetch(` 来自平台 SDK 语言包加载器（与 2.0.0 一致）。
 - [x] 桥接 `npm test` 30/30 通过；本地真实 ffmpeg 冒烟通过（copy-flac / copy-mp3 / flac / 整文件透传）。
-- [ ] GitHub 已推送 `main` 与 `v2.1.0` tag，Release 附件存在 `lgcscu-zmusic-2.1.0.zip`。
-- [ ] GHCR 存在 `ghcr.io/lgcscu/zmusic-bridge:2.1.0` 与 `latest`。
+- [x] GitHub 已推送 `main` 与 `v2.1.0` tag，Release 附件存在 `lgcscu-zmusic-2.1.0.zip`（308,098 字节）。
+- [x] GHCR 存在 `ghcr.io/lgcscu/zmusic-bridge:2.1.0`（amd64/arm64，镜像历史含 `apk add ffmpeg`）与 `latest`。
 - [x] 仓库与文档已脱敏：不含个人邮箱、个人 NAS 地址与账号名。
 - [ ] 微应用商店上传 `lgcscu-zmusic-2.1.0.zip`，填写 `RELEASE_NOTES_v2.1.0.md` 中的简介、更新日志。
 - [ ] 极空间用 `bridge/docker-compose.yml`（镜像 2.1.0）实际部署验证。
