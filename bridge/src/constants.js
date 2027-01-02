@@ -44,7 +44,8 @@ export const MAX_BODY_DRAIN_BYTES = 2 * 1024 * 1024
 // 旧版无盐 sha256 管理口令哈希的兼容截止日期（过期后必须升级为 scrypt）
 export const LEGACY_HASH_UPGRADE_DEADLINE = '2027-07-01'
 
-export const BRIDGE_FEATURES = ['session-v1', 'stream-v2']
+// slice-ffmpeg：支持按需切片（ffmpeg 按时间点产出片段，见 stream.js）；缺 ffmpeg 时不带此能力
+export const BRIDGE_FEATURES = ['session-v1', 'stream-v2', 'slice-ffmpeg']
 
 // 必须走 player_play_music 的机型，否则部分固件出现「灯亮无声」
 export const DEFAULT_MUSIC_API_MODELS = [

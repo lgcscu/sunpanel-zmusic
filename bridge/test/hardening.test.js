@@ -6,7 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Store } from '../src/store.js'
-import { StreamRegistry } from '../src/stream.js'
+import { StreamRegistry, buildSliceArgs, sliceContentType, sliceStrategies } from '../src/stream.js'
 import { hostAllowed, normalizeAllowedHosts } from '../src/guard.js'
 import { requestWithRedirects } from '../src/http.js'
 import { ADMIN, makeApp, musicTrack, sleep, waitFor } from './app-helper.js'
@@ -163,64 +163,60 @@ test('流代理：整文件 HEAD/Range、主机白名单、重定向逐跳校验
   assert.match((await res.json()).error, /音频源鉴权失败（HTTP 403）/)
 })
 
-test('切片代理：无 Range 200、Range 206、HEAD、越界 416、上游忽略 Range 时跳字节、上游错误映射', async (t) => {
+test('按需切片：ffmpeg 策略选择、失败回退、首字节超时换策略、无 ffmpeg 退化原码、上游错误映射', async (t) => {
   const app = await makeApp({
     mediaFiles: {
-      '/book.m4b': { size: 96000, pattern: true, byteRate: 8000 },
-      '/ignore.mp3': { size: 48000, pattern: true, ignoreRange: true },
+      '/book.flac': { size: 96000, pattern: true, byteRate: 8000, contentType: 'audio/flac' },
+      '/song.mp3': { size: 48000, pattern: true, byteRate: 8000, contentType: 'audio/mpeg' },
       '/missing.mp3': { statusCode: 404 },
       '/auth.mp3': { statusCode: 401 },
     },
+    streamOptions: { ffmpegOptions: { bytesPerSecond: 0 } },
   })
   t.after(async () => { await app.close(); app.cleanup() })
 
   const streamUrl = (entry) => `${app.base}/api/stream?token=${encodeURIComponent(entry.token)}`
   const slice = { start: 4, end: 8, duration: 12 }
-  const e = app.api.streams.createEntry(app.media.url('/book.m4b'), {}, { allowedHosts: HOSTS, slice })
-  // 96000 字节 / 12 秒：4s -> 32000，8s -> 64000，共 32000 字节
+  const e = app.api.streams.createEntry(app.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice })
+
+  // FLAC 源：auto 模式先尝试流拷贝（copy-flac）
   let res = await fetch(streamUrl(e))
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('content-length'), '32000')
-  const buf = Buffer.from(await res.arrayBuffer())
-  assert.equal(buf.length, 32000)
-  assert.equal(buf[0], (32000 * 31 + 7) & 0xff)
-  assert.equal(buf[31999], (63999 * 31 + 7) & 0xff)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'copy-flac')
+  assert.equal(res.headers.get('content-type'), 'audio/flac')
+  assert.equal(res.headers.get('content-length'), null)
+  const body = Buffer.from(await res.arrayBuffer())
+  assert.deepEqual(body, app.ffmpeg.state.output)
+  let call = app.ffmpeg.state.calls.at(-1)
+  assert.equal(call.url, app.media.url('/book.flac'))
+  assert.equal(call.strategy, 'copy-flac')
+  assert.equal(call.start, 4)
+  assert.equal(call.len, 4)
+  assert.ok(call.args.includes('-headers') === false, '无鉴权头时不应传 -headers')
 
-  res = await fetch(streamUrl(e), { headers: { Range: 'bytes=0-999' } })
-  assert.equal(res.status, 206)
-  assert.equal(res.headers.get('content-range'), 'bytes 0-999/32000')
-  assert.equal(res.headers.get('content-length'), '1000')
-  const part = Buffer.from(await res.arrayBuffer())
-  assert.deepEqual(part, buf.subarray(0, 1000))
-
-  res = await fetch(streamUrl(e), { headers: { Range: 'bytes=-500' } })
-  assert.equal(res.status, 206)
-  assert.equal(res.headers.get('content-range'), 'bytes 31500-31999/32000')
-  const tail = Buffer.from(await res.arrayBuffer())
-  assert.deepEqual(tail, buf.subarray(31500))
-
+  // HEAD 不启动 ffmpeg，直接返回策略对应类型
+  const callsBeforeHead = app.ffmpeg.state.calls.length
   res = await fetch(streamUrl(e), { method: 'HEAD' })
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('content-length'), '32000')
+  assert.equal(res.headers.get('x-zmusic-slice'), 'copy-flac')
+  assert.equal(res.headers.get('content-type'), 'audio/flac')
+  assert.equal(app.ffmpeg.state.calls.length, callsBeforeHead)
 
-  res = await fetch(streamUrl(e), { headers: { Range: 'bytes=50000-60000' } })
-  assert.equal(res.status, 416)
-  assert.equal(res.headers.get('content-range'), 'bytes */32000')
-
-  // 上游忽略 Range 返回 200：桥接应跳过前面字节并只输出请求区间
-  const e2 = app.api.streams.createEntry(app.media.url('/ignore.mp3'), {}, {
+  // MP3 源：auto 模式先尝试 copy-mp3
+  const e2 = app.api.streams.createEntry(app.media.url('/song.mp3'), {}, {
     allowedHosts: HOSTS,
     slice: { start: 2, end: 4, duration: 5 },
   })
-  res = await fetch(streamUrl(e2), { headers: { Range: 'bytes=100-299' } })
-  assert.equal(res.status, 206)
-  assert.equal(res.headers.get('content-length'), '200')
-  const skipped = Buffer.from(await res.arrayBuffer())
-  // 文件 48000 字节 / 5 秒 = 9600 字节/秒，2s -> 19200，再加 Range 起点 100 => 源文件第 19300 字节
-  const byteAt = (i) => (i * 31 + 7) & 0xff
-  assert.equal(skipped[0], byteAt(19300))
-  assert.equal(skipped[199], byteAt(19499))
+  res = await fetch(streamUrl(e2))
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'copy-mp3')
+  assert.equal(res.headers.get('content-type'), 'audio/mpeg')
+  call = app.ffmpeg.state.calls.at(-1)
+  assert.equal(call.strategy, 'copy-mp3')
+  assert.equal(call.start, 2)
+  assert.equal(call.len, 2)
 
+  // 上游错误：交给原码代理返回明确 502
   const e3 = app.api.streams.createEntry(app.media.url('/missing.mp3'), {}, { allowedHosts: HOSTS, slice })
   res = await fetch(streamUrl(e3))
   assert.equal(res.status, 502)
@@ -229,6 +225,112 @@ test('切片代理：无 Range 200、Range 206、HEAD、越界 416、上游忽�
   res = await fetch(streamUrl(e4))
   assert.equal(res.status, 502)
   assert.match((await res.json()).error, /音频源鉴权失败（HTTP 401）/)
+
+  // 鉴权头透传给 ffmpeg（-headers）
+  const e5 = app.api.streams.createEntry(app.media.url('/book.flac'), { Authorization: 'Bearer token-1', Referer: 'http://nas/' }, {
+    allowedHosts: HOSTS,
+    slice,
+  })
+  res = await fetch(streamUrl(e5))
+  assert.equal(res.status, 200)
+  await res.arrayBuffer()
+  call = app.ffmpeg.state.calls.at(-1)
+  const hIdx = call.args.indexOf('-headers')
+  assert.ok(hIdx > 0 && /Authorization: Bearer token-1/.test(call.args[hIdx + 1]) && /Referer: http:\/\/nas\//.test(call.args[hIdx + 1]))
+
+  // 切片成功结束：流写完后通知会话（连播用）
+  const done = []
+  const prevOnDone = app.api.streams.onDone
+  app.api.streams.setOnDone((id) => { done.push(id); prevOnDone?.(id) })
+  res = await fetch(streamUrl(app.api.streams.createEntry(app.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice })))
+  await res.arrayBuffer()
+  await waitFor(() => done.length === 1, { timeout: 1500, label: '切片结束通知' })
+})
+
+test('按需切片：copy 失败换无损重编、首字节超时换策略、全部失败或无 ffmpeg 退化原码从头', async (t) => {
+  // copy-flac 失败（非 0 退出） -> flac
+  const appA = await makeApp({
+    mediaFiles: { '/book.flac': { size: 96000, pattern: true, contentType: 'audio/flac' } },
+    streamOptions: { ffmpegOptions: { fail: ['copy-flac'] } },
+  })
+  t.after(async () => { await appA.close(); appA.cleanup() })
+  const e = appA.api.streams.createEntry(appA.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice: { start: 4, end: 8, duration: 12 } })
+  let res = await fetch(`${appA.base}/api/stream?token=${encodeURIComponent(e.token)}`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'flac')
+  assert.equal(res.headers.get('content-type'), 'audio/flac')
+  assert.deepEqual(appA.ffmpeg.state.calls.map((c) => c.strategy), ['copy-flac', 'flac'])
+  await res.arrayBuffer()
+
+  // copy-flac 无输出（首字节超时） -> flac，且旧进程被 kill
+  const appB = await makeApp({
+    mediaFiles: { '/book.flac': { size: 96000, pattern: true, contentType: 'audio/flac' } },
+    streamOptions: { sliceFirstByteTimeoutMs: 150, ffmpegOptions: { silent: ['copy-flac'] } },
+  })
+  t.after(async () => { await appB.close(); appB.cleanup() })
+  const eB = appB.api.streams.createEntry(appB.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice: { start: 4, end: 8, duration: 12 } })
+  res = await fetch(`${appB.base}/api/stream?token=${encodeURIComponent(eB.token)}`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'flac')
+  assert.deepEqual(appB.ffmpeg.state.calls.map((c) => c.strategy), ['copy-flac', 'flac'])
+  assert.equal(appB.ffmpeg.state.calls[0].killed, true, '超时策略对应进程应被终止')
+  await res.arrayBuffer()
+
+  // 全部策略失败 -> 退化原码整文件（x-zmusic-slice: none）
+  const appC = await makeApp({
+    mediaFiles: { '/book.flac': { size: 9600, pattern: true, contentType: 'audio/flac' } },
+    streamOptions: { ffmpegOptions: { fail: ['copy-flac', 'flac', 'mp3'] } },
+  })
+  t.after(async () => { await appC.close(); appC.cleanup() })
+  const eC = appC.api.streams.createEntry(appC.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice: { start: 4, end: 8, duration: 12 } })
+  res = await fetch(`${appC.base}/api/stream?token=${encodeURIComponent(eC.token)}`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'none')
+  assert.equal(res.headers.get('content-length'), '9600')
+  assert.equal((await res.arrayBuffer()).byteLength, 9600)
+  assert.deepEqual(appC.ffmpeg.state.calls.map((c) => c.strategy), ['copy-flac', 'flac', 'mp3'])
+
+  // 没有 ffmpeg（探测失败）：健康接口不带 slice-ffmpeg，切片请求直接退化原码且不启动切片进程
+  const appD = await makeApp({
+    mediaFiles: { '/book.flac': { size: 9600, pattern: true, contentType: 'audio/flac' } },
+    streamOptions: { ffmpegOptions: { version: false } },
+  })
+  t.after(async () => { await appD.close(); appD.cleanup() })
+  const health = await appD.call('GET', '/api/health')
+  assert.equal(health.status, 200)
+  assert.ok(!health.data.features.includes('slice-ffmpeg'), `无 ffmpeg 不应声明 slice-ffmpeg：${health.data.features}`)
+  assert.ok(health.data.features.includes('session-v1'))
+  const eD = appD.api.streams.createEntry(appD.media.url('/book.flac'), {}, { allowedHosts: HOSTS, slice: { start: 4, end: 8, duration: 12 } })
+  res = await fetch(`${appD.base}/api/stream?token=${encodeURIComponent(eD.token)}`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('x-zmusic-slice'), 'none')
+  assert.equal((await res.arrayBuffer()).byteLength, 9600)
+  assert.equal(appD.ffmpeg.state.calls.length, 0, '无 ffmpeg 时不应再尝试切片')
+})
+
+test('按需切片：策略与 ffmpeg 参数构造', () => {
+  assert.deepEqual(sliceStrategies('audio/flac', 'http://nas/a'), ['copy-flac', 'flac', 'mp3'])
+  assert.deepEqual(sliceStrategies('audio/mpeg', 'http://nas/a'), ['copy-mp3', 'flac', 'mp3'])
+  assert.deepEqual(sliceStrategies('audio/mp4', 'http://nas/a.m4b'), ['flac', 'mp3'])
+  assert.deepEqual(sliceStrategies('', 'http://nas/a.mp3?x=1'), ['copy-mp3', 'flac', 'mp3'])
+  assert.deepEqual(sliceStrategies('audio/flac', 'http://nas/a', 'copy'), ['copy-flac'])
+  assert.deepEqual(sliceStrategies('audio/mp4', 'http://nas/a.m4b', 'copy'), [])
+  assert.deepEqual(sliceStrategies('audio/mp4', 'http://nas/a.m4b', 'mp3'), ['mp3'])
+  assert.equal(sliceContentType('copy-flac'), 'audio/flac')
+  assert.equal(sliceContentType('flac'), 'audio/flac')
+  assert.equal(sliceContentType('copy-mp3'), 'audio/mpeg')
+  assert.equal(sliceContentType('mp3'), 'audio/mpeg')
+
+  const copyArgs = buildSliceArgs({ headers: {}, start: 5, end: 9, strategy: 'copy-flac', url: 'http://nas/a.flac' })
+  assert.deepEqual(copyArgs.slice(copyArgs.indexOf('-ss')), ['-ss', '5.000', '-i', 'http://nas/a.flac', '-t', '4.000', '-vn', '-sn', '-dn', '-c:a', 'copy', '-f', 'flac', 'pipe:1'])
+  assert.ok(copyArgs.includes('-loglevel') && copyArgs.includes('error') && copyArgs.includes('-nostdin'))
+  const flacArgs = buildSliceArgs({ headers: { Authorization: 'Bearer x' }, start: 1, end: 2.5, strategy: 'flac', url: 'http://nas/a', insecureTLS: true })
+  assert.ok(flacArgs.includes('-tls_verify'))
+  assert.ok(flacArgs.includes('-compression_level'))
+  assert.ok(flacArgs.includes('-headers'))
+  assert.ok(flacArgs.indexOf('-headers') < flacArgs.indexOf('-ss'), '输入选项必须在 -i 之前')
+  const mp3Args = buildSliceArgs({ headers: {}, start: 0, end: 3, strategy: 'mp3', url: 'http://nas/a' })
+  assert.ok(mp3Args.includes('libmp3lame') && mp3Args.includes('320k') && mp3Args.includes('44100'))
 })
 
 test('管理口令：scrypt 哈希、旧 sha256 校验后自动升级；连续输错锁定 429；超大请求体 413', async (t) => {
@@ -534,9 +636,10 @@ test('设备解析与健康接口：缓存为空时拉取设备清单、未知�
   assert.equal(res.status, 200)
   assert.equal(res.data.ok, true)
   assert.equal(res.data.loggedIn, true)
-  assert.equal(res.data.version, '2.0.0')
+  assert.equal(res.data.version, '2.1.0')
   assert.ok(res.data.features.includes('session-v1'))
   assert.ok(res.data.features.includes('stream-v2'))
+  assert.ok(res.data.features.includes('slice-ffmpeg'))
 
   // 设备缓存为空：会话按 deviceId 播放时应自动拉取设备清单
   res = await app.playSession({

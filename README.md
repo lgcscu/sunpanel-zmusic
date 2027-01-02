@@ -3,7 +3,7 @@
 ![Sun-Panel V2](https://img.shields.io/badge/Sun--Panel-V2-orange)
 ![Subsonic](https://img.shields.io/badge/Subsonic-compatible-green)
 ![Audiobookshelf](https://img.shields.io/badge/Audiobookshelf-native--API-purple)
-![Version](https://img.shields.io/badge/version-2.0.0-blue)
+![Version](https://img.shields.io/badge/version-2.1.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **音乐 + 有声书**，一套界面都能播。在 Sun-Panel V2 里，同一组卡片既能放 Subsonic 标准音乐库（媒体库 1 / 2，可接极音乐、Navidrome 等），也能直连 **Audiobookshelf 官方 API** 听书（媒体库 3，填 API 密钥即可，无需第三方网关）。切换媒体库后，卡片控件、歌词 / 章节区和乐库页一起切换。可选的小爱音箱投放，把正在播放的声音送到小米音箱。
@@ -11,13 +11,13 @@
 ## 快速上手
 
 1. 确认已安装 Sun-Panel V2，并有一个 Subsonic 兼容媒体库（极音乐默认端口 `8025`，Navidrome 默认 `4533`）或 Audiobookshelf（官方 API 默认 `13378`）。
-2. 前往 [Releases](https://github.com/lgcscu/sunpanel-zmusic/releases) 下载 `lgcscu-zmusic-2.0.0.zip`，在 Sun-Panel 中导入安装，或通过应用商店安装。
+2. 前往 [Releases](https://github.com/lgcscu/sunpanel-zmusic/releases) 下载 `lgcscu-zmusic-2.1.0.zip`，在 Sun-Panel 中导入安装，或通过应用商店安装。
 3. 添加「极音乐·有声书 · 正在播放」小部件，选 **2×2、2×4 或 4×4** 尺寸；打开设置页填写媒体库地址与凭据，点「测试连接」，确认可用后勾选「使用此媒体库」并保存。
 4. 卡片上点播放即可。右上角品牌图标打开乐库页，红心、切库、定时、小爱投放都在右上一排。
 
 > 浏览器在外网访问时，记得在设置页填写「播放地址（外网 HTTPS，可选）」，音频和封面由浏览器直连该地址；内网 JSON 接口走 Sun-Panel 后端透传。
 
-## 预览（v2.0.0 商店图集，按顺序，共 5 张）
+## 预览（v2.0.0 商店图集，v2.1.0 界面未变，按顺序共 5 张）
 
 | 1 · 总览 | 2 · 音乐卡片按键注解 |
 | --- | --- |
@@ -31,7 +31,7 @@
 | --- |
 | ![连接与设置](docs/screenshots/05-config.png) |
 
-> 5 张图可直接用于商店「应用图集」，均为 4:3、1600×1200 PNG、单张不超过 2 MB。中英文简介与商店表单见 [`docs/RELEASE_NOTES_v2.0.0.md`](docs/RELEASE_NOTES_v2.0.0.md)，图集说明见 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
+> 5 张图可直接用于商店「应用图集」，均为 4:3、1600×1200 PNG、单张不超过 2 MB。中英文简介与商店表单见 [`docs/RELEASE_NOTES_v2.1.0.md`](docs/RELEASE_NOTES_v2.1.0.md)（v2.0.0 资料见 [`docs/RELEASE_NOTES_v2.0.0.md`](docs/RELEASE_NOTES_v2.0.0.md)），图集说明见 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
 
 ## 功能
 
@@ -90,7 +90,7 @@
 ```yaml
 services:
   zmusic-bridge:
-    image: ghcr.io/lgcscu/zmusic-bridge:2.0.0
+    image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
     ports:
@@ -112,6 +112,8 @@ services:
 
 投放后整条播放队列交给桥接服务托管：自动连播与切歌、暂停恢复、定时停止、有声书 ±秒快进快退与跨章都在音箱端执行，关掉微应用页面也会继续。音乐卡片的「上一首 / 下一首」是切歌，进度条在音箱模式下只读；有声书的「上一首 / 下一首」是快退 / 快进，进度条可拖动。容器重启后会话恢复为「已中断」，点播放从原位置续播。
 
+音频流处理：从头播放与切歌全程**原码透传**，不转码、不切片；只有「中途投放」与单文件多章节（m4b）才由镜像内置的 ffmpeg 按需切片，优先无损封装，失败自动改用 FLAC 无损重编，最后兜底 320k MP3。
+
 > **免责声明**：小爱音箱桥接属于比较基础的个人自托管实现，参考了社区公开的小爱音箱 Docker 播放做法，仅供学习研究与个人使用；不保证长期稳定性，也不保证不触发米家 / 小米账号风控，建议使用小号尝试，风险自负。
 
 完整的 compose 示范、NAS 图形 Compose 写法、`docker run` 命令、配置项、会话接口与备份说明见 [`bridge/README.md`](bridge/README.md)。米家登录与账号凭据只保存在桥接服务本地，微应用不接触小米账号；不启用投送不影响其他功能。
@@ -131,7 +133,7 @@ services:
 
 ### 导入现成安装包
 
-1. 前往 [Releases](https://github.com/lgcscu/sunpanel-zmusic/releases) 下载 `lgcscu-zmusic-2.0.0.zip`。
+1. 前往 [Releases](https://github.com/lgcscu/sunpanel-zmusic/releases) 下载 `lgcscu-zmusic-2.1.0.zip`。
 2. 在 Sun-Panel 中导入，或通过应用商店安装。
 3. 添加「极音乐·有声书 · 正在播放」小部件并进入设置页。
 
@@ -151,7 +153,7 @@ npm run dev        # 开发预览
 cd bridge
 npm test           # 运行桥接服务测试
 npm start          # 使用本机 Node 22 启动
-docker build -t zmusic-bridge:2.0.0 .
+docker build -t zmusic-bridge:2.1.0 .
 ```
 
 ## 应用内配置
@@ -216,7 +218,8 @@ docker build -t zmusic-bridge:2.0.0 .
 - 定时停止靠插件自身播放器实现，本机播放时需要保持 Sun-Panel 页面打开；投放到小爱音箱时定时由桥接服务执行，关掉页面也会到点停止。
 - 小爱音箱投放要求桥接服务与音箱在同一局域网，且音箱能访问桥接服务填写的拉流地址。
 - 小爱音箱投放依赖社区公开的云端接口实现，不保证长期可用；不保证不触发小米账号风控，建议使用小号尝试，风险自负。
-- 投放到小爱音箱时：音乐进度条只读（音箱端无法精确跳转）；有声书快进快退按字节比例估算，可能有 1–3 秒误差；容器重启后需手动点播放续播。
+- 投放到小爱音箱时：音乐进度条只读（音箱端无法精确跳转）；有声书快进快退在切片模式下按章节时间轴定位；容器重启后需手动点播放续播。
+- 旧版桥接（2.0.0）不支持按需切片：从播放位置中途投放会被拒绝并提示升级桥接到 2.1.0，从头播放与切歌不受影响；新版桥接缺 ffmpeg 时中途投放退化为从头播放并在卡片提示。
 
 ## 常用命令
 

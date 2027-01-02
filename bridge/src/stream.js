@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
+import { spawn } from 'node:child_process'
 import {
   STREAM_TOKEN_TTL_MS,
   MAX_STREAM_ITEMS,
@@ -14,6 +15,66 @@ import { networkErrorMessage, isTlsCertificateError } from './http.js'
 
 const ALLOWED_UPSTREAM_HEADERS = ['Authorization', 'Referer', 'User-Agent']
 const FLUSH_INTERVAL_MS = 30_000
+// 按需切片（ffmpeg）：仅当投送位置不在开头或音频是单文件多章的一部分时才启用
+const FFMPEG_PROBE_TIMEOUT_MS = 5000
+const FFMPEG_FIRST_BYTE_TIMEOUT_MS = 25_000
+const FFMPEG_RW_TIMEOUT_US = 20_000_000
+// auto（默认）：源是 FLAC/MP3 先流拷贝，失败再无损转 FLAC、最后转 320k MP3；flac/mp3 可强制指定
+const SLICE_AUDIO_MODES = ['auto', 'copy', 'flac', 'mp3']
+
+function sliceAudioMode() {
+  const value = String(process.env.ZMUSIC_SLICE_AUDIO || 'auto').trim().toLowerCase()
+  return SLICE_AUDIO_MODES.includes(value) ? value : 'auto'
+}
+
+/** 按源内容类型决定切片策略顺序（策略名同时决定输出容器与 Content-Type） */
+export function sliceStrategies(contentType, url, mode = sliceAudioMode()) {
+  const ct = String(contentType || '').toLowerCase()
+  let ext = ''
+  try {
+    ext = new URL(String(url)).pathname.toLowerCase()
+  } catch {
+    // 地址无法解析时只看内容类型
+  }
+  const isFlac = ct.includes('flac') || /\.flac$/.test(ext) || /\.fla$/.test(ext)
+  const isMp3 = /mpeg|mp3/.test(ct) || /\.mp3$/.test(ext)
+  const copyFirst = isFlac ? 'copy-flac' : isMp3 ? 'copy-mp3' : null
+  if (mode === 'copy') return copyFirst ? [copyFirst] : []
+  if (mode === 'flac') return ['flac']
+  if (mode === 'mp3') return ['mp3']
+  if (copyFirst) return [copyFirst, 'flac', 'mp3']
+  return ['flac', 'mp3']
+}
+
+/** 切片策略 → 输出 Content-Type */
+export function sliceContentType(strategy) {
+  return String(strategy).includes('mp3') ? 'audio/mpeg' : 'audio/flac'
+}
+
+/** 构造 ffmpeg 参数：URL 输入 + 输入侧 -ss 定位（HTTP Range）+ 输出到 stdout */
+export function buildSliceArgs({ headers = {}, start = 0, end = 0, strategy = 'flac', url = '', insecureTLS = false }) {
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin']
+  if (insecureTLS) args.push('-tls_verify', '0')
+  args.push('-protocol_whitelist', 'http,https,tcp,tls')
+  args.push('-rw_timeout', String(FFMPEG_RW_TIMEOUT_US))
+  args.push('-user_agent', headers.UserAgent || 'Mozilla/5.0')
+  const extra = []
+  if (headers.Authorization) extra.push(`Authorization: ${headers.Authorization}`)
+  if (headers.Referer) extra.push(`Referer: ${headers.Referer}`)
+  if (extra.length) args.push('-headers', `${extra.join('\r\n')}\r\n`)
+  const from = Math.max(0, Number(start) || 0)
+  const to = Math.max(from + 0.05, Number(end) || 0)
+  args.push('-ss', from.toFixed(3))
+  args.push('-i', String(url))
+  args.push('-t', (to - from).toFixed(3))
+  args.push('-vn', '-sn', '-dn')
+  if (strategy === 'copy-flac') args.push('-c:a', 'copy', '-f', 'flac')
+  else if (strategy === 'copy-mp3') args.push('-c:a', 'copy', '-f', 'mp3')
+  else if (strategy === 'flac') args.push('-c:a', 'flac', '-compression_level', '0', '-f', 'flac')
+  else args.push('-c:a', 'libmp3lame', '-b:a', '320k', '-ar', '44100', '-ac', '2', '-f', 'mp3')
+  args.push('pipe:1')
+  return args
+}
 
 function jsonError(res, status, message) {
   if (res.headersSent) {
@@ -46,6 +107,11 @@ export class StreamRegistry {
     this.activeStreams = 0
     this.onDone = null
     this.closed = false
+    this.ffmpegPath = String(options.ffmpegPath || process.env.FFMPEG_PATH || 'ffmpeg')
+    this._spawn = typeof options.spawn === 'function' ? options.spawn : spawn
+    this.sliceFirstByteTimeoutMs = Math.max(50, Number(options.sliceFirstByteTimeoutMs) || FFMPEG_FIRST_BYTE_TIMEOUT_MS)
+    this._sliceProbe = null
+    this._sliceAvailable = false
     this._agentHttp = new http.Agent({ keepAlive: true, maxSockets: MAX_CONCURRENT_STREAMS })
     this._agentHttps = new https.Agent({ keepAlive: true, maxSockets: MAX_CONCURRENT_STREAMS })
     this._load()
@@ -334,6 +400,53 @@ export class StreamRegistry {
     }
   }
 
+  /**
+   * 是否具备按需切片能力（本机有可用的 ffmpeg）。
+   * 结果缓存：没有 ffmpeg 时中途投放会退化为从头播放，而不是产出坏流。
+   */
+  canSlice() {
+    if (!this._sliceProbe) {
+      this._sliceProbe = new Promise((resolve) => {
+        let done = false
+        const finish = (ok) => {
+          if (done) return
+          done = true
+          this._sliceAvailable = ok
+          resolve(ok)
+        }
+        let proc
+        try {
+          proc = this._spawn(this.ffmpegPath, ['-version'], { stdio: 'ignore', windowsHide: true })
+        } catch {
+          finish(false)
+          return
+        }
+        if (!proc) {
+          finish(false)
+          return
+        }
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL')
+          } catch {
+            // 已退出
+          }
+          finish(false)
+        }, FFMPEG_PROBE_TIMEOUT_MS)
+        timer.unref?.()
+        proc.on('error', () => {
+          clearTimeout(timer)
+          finish(false)
+        })
+        proc.on('exit', (code) => {
+          clearTimeout(timer)
+          finish(code === 0)
+        })
+      })
+    }
+    return this._sliceProbe
+  }
+
   _log(req, entry, status, extra = '') {
     let host = ''
     try {
@@ -359,8 +472,15 @@ export class StreamRegistry {
     res.on('close', () => { this.activeStreams = Math.max(0, this.activeStreams - 1) })
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET'
     try {
-      if (entry.slice) await this._proxySliced(req, res, entry, method)
-      else await this._proxyFull(req, res, entry, method)
+      if (entry.slice) {
+        // 需要切片：有 ffmpeg 时按需实时截取；没有 ffmpeg 或全部策略失败则退回原码从头播放
+        const sliced = (await this.canSlice()) ? await this._proxyFfmpeg(req, res, entry, method) : false
+        if (sliced) return
+        console.log(`[stream] up=${(() => { try { return new URL(entry.url).host } catch { return '-' } })()} slice=fallback-full`)
+        await this._proxyFull(req, res, entry, method, { 'x-zmusic-slice': 'none' })
+      } else {
+        await this._proxyFull(req, res, entry, method)
+      }
     } catch (err) {
       const code = err?.code || ''
       const message = code === 'HOST_NOT_ALLOWED'
@@ -375,7 +495,7 @@ export class StreamRegistry {
     }
   }
 
-  async _proxyFull(req, res, entry, method) {
+  async _proxyFull(req, res, entry, method, extraHeaders = {}) {
     const headers = { ...entry.headers }
     if (req.headers.range) headers.Range = String(req.headers.range)
     const { req: upReq, res: upRes } = await this._openUpstream(entry, entry.url, { method, headers })
@@ -397,6 +517,7 @@ export class StreamRegistry {
       if (upRes.headers[key] !== undefined) out[key] = upRes.headers[key]
     }
     out['cache-control'] = 'no-store'
+    for (const [key, value] of Object.entries(extraHeaders)) out[key.toLowerCase()] = value
     res.writeHead(status, out)
     if (method === 'HEAD') {
       upRes.resume()
@@ -454,178 +575,230 @@ export class StreamRegistry {
     })
   }
 
-  async _ensureSize(entry) {
-    if (entry.size > 0) return entry.size
-    const headers = { ...entry.headers, Range: 'bytes=0-0' }
-    const { req: upReq, res: upRes } = await this._openUpstream(entry, entry.url, { method: 'GET', headers })
-    const status = upRes.statusCode || 0
-    const contentRange = String(upRes.headers['content-range'] || '')
-    const contentLength = Number(upRes.headers['content-length']) || 0
-    upRes.destroy()
-    upReq.destroy()
-    if (status >= 400) {
-      const err = new Error(status === 401 || status === 403
-        ? `音频源鉴权失败（HTTP ${status}）`
-        : status === 404
-          ? '音频源返回 404，音频不存在'
-          : `音频源返回 HTTP ${status}`)
-      err.code = 'UPSTREAM_HTTP'
-      err.upstreamStatus = status
-      throw err
+  /** 轻量探测上游：取内容类型用于挑选切片策略，不读取响应体 */
+  async _probeUpstream(entry) {
+    try {
+      const { req: upReq, res: upRes } = await this._openUpstream(entry, entry.url, {
+        method: 'GET',
+        headers: { ...entry.headers, Range: 'bytes=0-0' },
+      })
+      upReq.on('error', () => {})
+      upRes.on('error', () => {})
+      const status = upRes.statusCode || 0
+      const contentType = String(upRes.headers['content-type'] || '').toLowerCase()
+      upRes.destroy()
+      upReq.destroy()
+      return { status, contentType }
+    } catch {
+      return { status: 0, contentType: '' }
     }
-    let total = 0
-    const match = contentRange.match(/\/(\d+)\s*$/)
-    if (match) total = Number(match[1])
-    if (!total && status === 200 && contentLength > 0) total = contentLength
-    if (!(total > 0)) {
-      const err = new Error('音频源不支持分段读取（无法获取文件大小）')
-      err.upstreamStatus = status
-      throw err
-    }
-    entry.size = total
-    this.dirty = true
-    return total
   }
 
-  async _proxySliced(req, res, entry, method) {
-    const size = await this._ensureSize(entry)
-    const duration = Number(entry.slice.duration)
-    const startSec = Math.max(0, Math.min(Number(entry.slice.start) || 0, duration))
-    let endSec = entry.slice.end === null || entry.slice.end === undefined ? duration : Number(entry.slice.end)
-    endSec = Math.max(startSec + 0.05, Math.min(endSec, duration))
-    let fileStart = Math.floor((size * startSec) / duration)
-    let fileEnd = Math.min(size, Math.ceil((size * endSec) / duration))
-    if (fileEnd <= fileStart) {
-      fileStart = Math.min(fileStart, size - 1)
-      fileEnd = Math.min(size, fileStart + 1)
+  /**
+   * 启动一个 ffmpeg 切片进程，等待首字节（或首字节前失败）
+   * @returns {{ proc: import('node:child_process').ChildProcess, first: Promise<{ok:boolean, error?:string}>, firstChunk: Buffer|null, stderr: () => string }}
+   */
+  _startSlice(args, label) {
+    let proc
+    try {
+      proc = this._spawn(this.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    } catch (err) {
+      return { proc: null, first: Promise.resolve({ ok: false, error: err?.message || 'ffmpeg 启动失败' }), firstChunk: null, stderr: () => '' }
     }
-    const servedLen = fileEnd - fileStart
-    if (!(servedLen > 0)) {
-      jsonError(res, 502, '音频切片范围无效')
-      return
+    if (!proc || !proc.stdout) {
+      return { proc: null, first: Promise.resolve({ ok: false, error: 'ffmpeg 启动失败' }), firstChunk: null, stderr: () => '' }
     }
-
-    const rangeHeader = String(req.headers.range || '').trim()
-    let a = 0
-    let b = servedLen - 1
-    let hasRange = false
-    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader)
-    if (m) {
-      hasRange = true
-      if (m[1] === '' && m[2] !== '') {
-        const suffix = Number(m[2])
-        a = Math.max(0, servedLen - suffix)
-        b = servedLen - 1
-      } else if (m[1] !== '') {
-        a = Number(m[1])
-        b = m[2] === '' ? servedLen - 1 : Math.min(Number(m[2]), servedLen - 1)
-      }
-      if (!Number.isFinite(a) || !Number.isFinite(b) || a > b || a >= servedLen) {
-        res.writeHead(416, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Content-Range': `bytes */${servedLen}`,
-          'Cache-Control': 'no-store',
-        })
-        res.end(JSON.stringify({ error: '请求范围超出音频长度' }))
-        return
-      }
-    }
-
-    const headers = { ...entry.headers, Range: `bytes=${fileStart + a}-${fileStart + b}` }
-    const { req: upReq, res: upRes } = await this._openUpstream(entry, entry.url, { method: 'GET', headers })
-    const status = upRes.statusCode || 0
-    const contentType = String(upRes.headers['content-type'] || 'audio/mpeg')
-    this._log(req, entry, status, `slice=${startSec.toFixed(1)}-${endSec.toFixed(1)}/${duration.toFixed(1)} bytes=${a}-${b}/${servedLen}`)
-    if (status !== 200 && status !== 206) {
-      upRes.resume()
-      upReq.destroy()
-      const detail = status === 401 || status === 403
-        ? `音频源鉴权失败（HTTP ${status}）`
-        : status === 404
-          ? '音频源返回 404，音频不存在'
-          : `音频源返回 HTTP ${status}`
-      jsonError(res, 502, detail)
-      return
-    }
-
-    const out = {
-      'Content-Type': contentType,
-      'Content-Length': String(b - a + 1),
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
-    }
-    if (hasRange) {
-      out['Content-Range'] = `bytes ${a}-${b}/${servedLen}`
-      res.writeHead(206, out)
-    } else {
-      res.writeHead(200, out)
-    }
-    if (method === 'HEAD') {
-      upRes.destroy()
-      upReq.destroy()
-      res.end()
-      return
-    }
-
-    // 上游忽略 Range 返回 200 时，从完整文件流里丢弃前面的字节
-    let skip = status === 200 ? fileStart + a : 0
-    let remaining = b - a + 1
-    let completed = false
-    const coversToEnd = b === servedLen - 1
-    const finish = (notify) => {
-      if (completed) return
-      completed = true
-      upRes.destroy()
-      upReq.destroy()
-      if (!res.writableEnded) res.end()
-      if (notify && coversToEnd) this._notifyDone(entry)
-    }
-    upRes.on('data', (chunk) => {
-      if (completed) return
-      let buf = chunk
-      if (skip > 0) {
-        if (buf.length <= skip) {
-          skip -= buf.length
+    const state = { proc, firstChunk: null, stderr: () => stderr }
+    let stderr = ''
+    let exitInfo = null
+    proc.stderr?.on('data', (chunk) => {
+      if (stderr.length < 2000) stderr += String(chunk)
+    })
+    proc.stderr?.on('error', () => {})
+    proc.stdout.on('error', () => {})
+    proc.on('error', (err) => {
+      if (!exitInfo) exitInfo = { code: null, error: err?.message || 'ffmpeg 启动失败' }
+    })
+    proc.on('exit', (code, signal) => {
+      if (!exitInfo) exitInfo = { code, signal }
+    })
+    proc.on('close', (code, signal) => {
+      if (!exitInfo) exitInfo = { code, signal }
+    })
+    state.exitInfo = () => exitInfo
+    state.first = new Promise((resolve) => {
+      let done = false
+      const timer = setTimeout(() => finish(false, 'ffmpeg 首字节超时'), this.sliceFirstByteTimeoutMs)
+      timer.unref?.()
+      function finish(ok, error) {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        proc.stdout.off('data', onData)
+        if (ok) {
+          proc.stdout.pause()
+          resolve({ ok: true })
           return
         }
-        buf = buf.subarray(skip)
-        skip = 0
-      }
-      if (remaining <= 0) return
-      if (buf.length > remaining) buf = buf.subarray(0, remaining)
-      remaining -= buf.length
-      if (remaining <= 0) {
-        // res.end 的回调在尾包真正 flush 后才触发，避免高码率/弱网下尾字节被截断
-        if (completed) return
-        completed = true
-        upRes.destroy()
-        upReq.destroy()
-        if (!res.writableEnded) {
-          res.end(buf, () => { if (coversToEnd) this._notifyDone(entry) })
-        } else if (coversToEnd) {
-          this._notifyDone(entry)
+        const detail = stderr.trim().slice(0, 240)
+        const code = exitInfo?.code
+        const reason = error
+          || (detail ? `ffmpeg ${label} 失败：${detail}` : '')
+          || (code !== undefined && code !== null ? `ffmpeg ${label} 退出(${code})` : `ffmpeg ${label} 失败`)
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // 已退出
         }
-        return
+        resolve({ ok: false, error: reason })
       }
-      if (!res.write(buf)) upRes.pause()
+      function onData(chunk) {
+        if (done) return
+        state.firstChunk = chunk
+        finish(true)
+      }
+      proc.stdout.on('data', onData)
+      proc.stdout.once('end', () => finish(false, 'ffmpeg 无输出'))
+      proc.once('error', (err) => finish(false, err?.message || 'ffmpeg 启动失败'))
+      proc.once('exit', (code) => finish(false, code === 0 ? 'ffmpeg 无输出' : `ffmpeg ${label} 退出(${code})`))
     })
-    res.on('drain', () => {
-      if (!completed) upRes.resume()
-    })
-    upRes.on('end', () => {
-      if (completed) return
-      // 上游提前结束：按实际收到的字节结束，让下游感知长度不完整
+    return state
+  }
+
+  /**
+   * ffmpeg 按需切片：依次尝试策略（流拷贝 → 无损 FLAC 重编 → 320k MP3），
+   * 首个能在超时内产出字节的策略生效。全部失败返回 false，由调用方退回原码从头播放。
+   */
+  async _proxyFfmpeg(req, res, entry, method) {
+    const slice = entry.slice
+    const duration = Number(slice.duration) || 0
+    const start = Math.max(0, Math.min(Number(slice.start) || 0, duration))
+    let end = slice.end === null || slice.end === undefined ? duration : Number(slice.end)
+    end = Math.max(start + 0.05, Math.min(end, duration))
+
+    const probe = await this._probeUpstream(entry)
+    // 上游本身不可用（鉴权 / 不存在 / 故障）直接交给原码代理返回明确错误
+    if (probe.status !== 200 && probe.status !== 206) return false
+    const strategies = sliceStrategies(probe.contentType, entry.url)
+    if (!strategies.length) return false
+
+    if (method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Type': sliceContentType(strategies[0]),
+        'Cache-Control': 'no-store',
+        'X-Zmusic-Slice': strategies[0],
+      })
+      res.end()
+      return true
+    }
+
+    const insecureTLS = this._insecureFor(entry, entry.url)
+    let lastError = ''
+    for (const strategy of strategies) {
+      const args = buildSliceArgs({
+        headers: entry.headers,
+        start,
+        end,
+        strategy,
+        url: entry.url,
+        insecureTLS,
+      })
+      const child = this._startSlice(args, strategy)
+      if (!child.proc) {
+        lastError = 'ffmpeg 启动失败'
+        break
+      }
+      const first = await child.first
+      if (!first.ok) {
+        lastError = first.error || 'ffmpeg 失败'
+        console.log(`[stream] slice=${strategy} failed: ${lastError}`)
+        continue
+      }
+      // 判定成功：写出响应头并流式转发
+      res.writeHead(200, {
+        'Content-Type': sliceContentType(strategy),
+        'Cache-Control': 'no-store',
+        'X-Zmusic-Slice': strategy,
+      })
+      this._log(req, entry, 200, `slice=${strategy} ${start.toFixed(2)}-${end.toFixed(2)}/${duration.toFixed(2)}`)
+      this._pipeSlice(req, res, entry, child)
+      return true
+    }
+    if (lastError) console.log(`[stream] slice none: ${lastError}`)
+    return false
+  }
+
+  _pipeSlice(req, res, entry, child) {
+    const proc = child.proc
+    const stdout = proc.stdout
+    let completed = false
+    let stdoutEnded = false
+    let exitCode
+    const kill = () => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        // 已退出
+      }
+    }
+    const finish = () => {
+      if (completed || !stdoutEnded || exitCode === undefined) return
       completed = true
-      upReq.destroy()
-      res.destroy()
+      if (exitCode === 0) {
+        if (!res.writableEnded) res.end(() => this._notifyDone(entry))
+        else this._notifyDone(entry)
+      } else {
+        const detail = child.stderr().trim().slice(0, 240)
+        console.log(`[stream] slice pipe aborted exit=${exitCode}${detail ? ` ${detail}` : ''}`)
+        res.destroy()
+      }
+    }
+    const write = (chunk) => {
+      if (completed || !chunk || !chunk.length) return true
+      if (res.write(chunk)) return true
+      stdout.pause()
+      return false
+    }
+    const pipeHead = () => {
+      stdout.on('data', write)
+      res.on('drain', () => {
+        if (!completed) stdout.resume()
+      })
+      if (child.firstChunk) {
+        // 首块能写进响应才继续拉取；写不进时等 drain 再恢复
+        if (write(child.firstChunk)) stdout.resume()
+      } else {
+        stdout.resume()
+      }
+    }
+    pipeHead()
+    stdout.on('end', () => {
+      stdoutEnded = true
+      const info = child.exitInfo()
+      if (info && info.code !== undefined) exitCode = info.code
+      finish()
     })
-    upRes.on('error', () => finish(false))
-    upReq.on('error', () => finish(false))
+    stdout.on('error', () => {
+      if (!completed) {
+        completed = true
+        kill()
+        res.destroy()
+      }
+    })
+    proc.on('close', (code) => {
+      if (exitCode === undefined) exitCode = code
+      finish()
+    })
+    proc.on('error', () => {
+      if (!completed) {
+        completed = true
+        res.destroy()
+      }
+    })
     res.on('close', () => {
       if (!completed) {
         completed = true
-        upRes.destroy()
-        upReq.destroy()
+        kill()
       }
     })
   }

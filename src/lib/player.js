@@ -56,6 +56,7 @@ import {
   speakerSessionPlay,
   speakerStatus,
   speakerSupportsSession,
+  speakerSupportsSlice,
   setBridgeAllowedHosts,
 } from './speaker.js';
 
@@ -179,6 +180,13 @@ function resetSpeakerRevision() {
 let speakerCmdSeq = 0;
 /** 上次 health 能力探测时间 */
 let capabilityCheckedAt = 0;
+/** 桥接是否支持按需切片（2.1+ 且容器内置 ffmpeg）：null 未探测 / true / false */
+let speakerSliceSupported = null;
+/** 桥接缺 ffmpeg 导致中途投放退化为从头播放时的一行提示（播放期间持续显示，切歌/退出后清除） */
+let speakerSliceNotice = '';
+const SPEAKER_SLICE_NOTICE = '桥接服务缺少 ffmpeg，无法从原位置续播，已改为从头播放';
+/** 投放期间用于维持系统媒体控制会话的静音宿主 <audio> */
+let speakerHostAudio = null;
 
 /* 歌词缓存与能力探测 */
 const lyricsCache = new Map();
@@ -380,6 +388,25 @@ function reportPlaybackFailure(song, code = 0, url = '') {
   if (isUnsupportedAudioFormat(song, url)) return reportUnsupportedAudio(UNSUPPORTED_AUDIO_MESSAGE(song));
   if (!url) return reportUnsupportedAudio(EMPTY_STREAM_MESSAGE(song));
   if (code === 4) return reportUnsupportedAudio(DECODE_ERROR_MESSAGE(song));
+  const label = audioFormatLabel(song);
+  if (code === 2) {
+    return reportUnsupportedAudio(
+      `播放失败：${label}。原因：网络中断或播放地址无法访问（音频源未响应）。`
+      + '建议：检查媒体库地址、NAS 网络连接与音频文件是否存在后重试。',
+    );
+  }
+  if (code === 3) {
+    return reportUnsupportedAudio(
+      `播放失败：${label}。原因：音频数据损坏或编码不受支持，浏览器解码失败。`
+      + '建议：重新获取该音频，或转为 MP3/M4A/M4B 后在媒体库重新扫描。',
+    );
+  }
+  if (code === 1) {
+    return reportUnsupportedAudio(
+      `播放失败：${label}。原因：加载被中止或播放地址已失效。`
+      + '建议：点击播放重试；如仍失败请检查媒体库连接或重新扫描该音频。',
+    );
+  }
   return reportUnsupportedAudio(song?.abs
     ? '有声书音频加载失败，请检查播放地址与网络'
     : '音频加载失败，请检查「播放地址」是否可被浏览器访问');
@@ -387,13 +414,17 @@ function reportPlaybackFailure(song, code = 0, url = '') {
 
 /** 流异常时按原进度重连一次，仍失败才向用户报错 */
 function reconnectStream() {
-  if (!state.playing || !currentSong() || streamRetryCount >= 1) {
+  const song = currentSong();
+  if (!state.playing || !song || streamRetryCount >= 1) {
     state.playing = false;
-    state.error = '音频加载失败，请检查「播放地址」是否可被浏览器访问';
+    const code = audio?.error?.code;
+    state.error = code === 2
+      ? '音频加载中断：网络异常或播放地址无法访问，重试后仍失败'
+      : '音频加载失败，请检查「播放地址」是否可被浏览器访问';
     emit();
     return;
   }
-  if (isUnsupportedAudioFormat(currentSong())) {
+  if (isUnsupportedAudioFormat(song)) {
     reportUnsupportedAudio();
     return;
   }
@@ -424,6 +455,8 @@ function bindVisibilityRecovery() {
       lastHiddenAt = 0;
       resumeFromBackground();
     } else {
+      // 回到前台立即刷新媒体控制中心的位置/状态（音箱投放时以音箱位置为准）
+      if (state.speakerMode) mediaSessionState.lastPositionSync = 0;
       syncMediaSession(true);
     }
   });
@@ -439,6 +472,10 @@ function syncLoopFlag() {
 }
 
 function emit() {
+  if (!state.speakerMode && speakerSliceNotice) {
+    speakerSliceNotice = '';
+    if (state.error === SPEAKER_SLICE_NOTICE) state.error = '';
+  }
   const snapshot = { ...state };
   listeners.forEach((listener) => {
     try {
@@ -989,6 +1026,76 @@ function stopSpeakerWatch() {
   speakerPolling = false;
 }
 
+/** 8kHz/8bit 单声道静音 WAV（约 200ms），供投放期间维持系统媒体控制会话，不产生任何声音 */
+function silentWavDataUri() {
+  const rate = 8000;
+  const samples = 1600;
+  const buf = new Uint8Array(44 + samples);
+  const view = new DataView(buf.buffer);
+  const tag = (offset, text) => {
+    for (let i = 0; i < text.length; i += 1) buf[offset + i] = text.charCodeAt(i);
+  };
+  tag(0, 'RIFF');
+  view.setUint32(4, 36 + samples, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  tag(36, 'data');
+  view.setUint32(40, samples, true);
+  buf.fill(128, 44);
+  let binary = '';
+  for (let i = 0; i < buf.length; i += 1) binary += String.fromCharCode(buf[i]);
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+/** 投放期间保持一个循环静音 <audio>，让系统媒体键/锁屏控件持续指向本页 */
+function startSpeakerHostAudio() {
+  if (typeof document === 'undefined' || !state.speakerMode) return;
+  if (speakerHostAudio) {
+    if (!speakerHostAudio.paused) return;
+    try {
+      const res = speakerHostAudio.play();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch {
+      // 忽略自动播放限制
+    }
+    return;
+  }
+  try {
+    const element = document.createElement('audio');
+    element.preload = 'auto';
+    element.loop = true;
+    element.volume = 0;
+    element.muted = true;
+    element.setAttribute('playsinline', '');
+    element.style.display = 'none';
+    element.src = silentWavDataUri();
+    document.body.appendChild(element);
+    speakerHostAudio = element;
+    const res = element.play();
+    if (res && typeof res.catch === 'function') res.catch(() => {});
+  } catch {
+    speakerHostAudio = null;
+  }
+}
+
+function stopSpeakerHostAudio() {
+  if (!speakerHostAudio) return;
+  try {
+    pauseAudio(speakerHostAudio);
+    speakerHostAudio.removeAttribute('src');
+    speakerHostAudio.load();
+  } catch {
+    // 清理失败不影响切换
+  }
+}
+
 function normalizeSpeakerPosition(value) {
   const n = Number(value) || 0;
   return n > 10000 ? n / 1000 : n;
@@ -1047,6 +1154,7 @@ function applySpeakerSnapshot(snap) {
   if (stateName === 'idle') {
     // 桥接 stop 后仍保留 idle 会话：退出音箱模式并给出明确提示，避免界面卡在播放态
     stopSpeakerWatch();
+    stopSpeakerHostAudio();
     speakerWasPlaying = false;
     state.speakerMode = false;
     state.speakerStatus = '';
@@ -1082,12 +1190,20 @@ function applySpeakerSnapshot(snap) {
     state.volume = Math.max(0, Math.min(1, Number(snap.volume) / 100));
   }
   state.speakerWarning = String(snap.warning || '');
+  // 切片模式：none 表示中途投放被桥接退化为从头播放（容器缺 ffmpeg），给一行持续提示
+  const sliceMode = String(snap.sliceMode || '');
+  if (sliceMode === 'none') {
+    speakerSliceNotice = SPEAKER_SLICE_NOTICE;
+  } else if (sliceMode === 'ffmpeg' || sliceMode === 'full') {
+    speakerSliceNotice = '';
+  }
 
   // 错误提示：会话报错优先；桥接重启恢复的 interrupted 给出明确的续播提示
   if (snap.error) setSpeakerError(String(snap.error));
   else if (stateName === 'interrupted') {
     setSpeakerError(`播放已中断，点播放从 ${formatDuration(pos)} 继续`);
-  } else setSpeakerError('');
+  } else if (speakerSliceNotice) setSpeakerError(speakerSliceNotice);
+  else setSpeakerError('');
 
   // 定时同步：桥接到点会自动清空 timer 并暂停
   if (snap.timer && snap.timer.active) {
@@ -1127,6 +1243,10 @@ function applySpeakerSnapshot(snap) {
   if (index !== prevIndex || timerKeyOf(state.timer) !== prevTimerKey || state.volume !== prevVolume) {
     persist();
   }
+  // 投放/切歌后确保歌词与当前曲目对齐（本机播放路径会直接调用，音箱链路在此统一补上）
+  const song = currentSong();
+  if (song && state.lyrics.songId !== song.id) scheduleLyrics(song);
+  startSpeakerHostAudio();
   emit();
   if (isAbs()) reportAbsProgress();
 }
@@ -1161,6 +1281,7 @@ function startSpeakerWatch() {
         if (!snap) {
           // 桥接已无此设备的会话（服务端被清理）：退出音箱模式等待重新投放
           stopSpeakerWatch();
+          stopSpeakerHostAudio();
           state.speakerMode = false;
           state.speakerStatus = '';
           state.speakerDeviceId = '';
@@ -1202,6 +1323,7 @@ function startSpeakerWatch() {
       speakerFailCount += 1;
       if (speakerFailCount >= 6) {
         stopSpeakerWatch();
+        stopSpeakerHostAudio();
         speakerWasPlaying = false;
         state.speakerMode = false;
         state.speakerStatus = 'error';
@@ -1304,6 +1426,7 @@ function stopSpeakerForEmptyQueue() {
     speakerSessionCommand(api, speakerConfig(), state.speakerDeviceId, 'stop').catch(() => {});
   }
   stopSpeakerWatch();
+  stopSpeakerHostAudio();
   speakerWasPlaying = false;
   state.speakerMode = false;
   state.speakerStatus = '';
@@ -1404,6 +1527,7 @@ async function playOnSpeaker(song, deviceId = '', options = {}) {
       const health = await speakerHealth(api, cfg);
       probed = true;
       capabilityCheckedAt = Date.now();
+      speakerSliceSupported = speakerSupportsSlice(health);
       const supported = speakerSupportsSession(health);
       if (supported === true) {
         state.speakerSessionSupported = true;
@@ -1440,12 +1564,15 @@ async function playOnSpeaker(song, deviceId = '', options = {}) {
     speakerWasPlaying = true;
     speakerSyncPos = 0;
     speakerSyncAt = Date.now();
+    scheduleLyrics(song);
+    startSpeakerHostAudio();
     emit();
     startSpeakerWatch();
     if (isAbs()) reportAbsProgress();
   } catch (err) {
     state.speakerMode = false;
     state.speakerStatus = 'error';
+    stopSpeakerHostAudio();
     resetSpeakerRevision();
     const msg = String(err?.message || '投放到音箱失败');
     setSpeakerError(msg.includes('登录') ? '音箱桥接服务登录态失效，请在桥接服务页面重新扫码' : msg);
@@ -1518,7 +1645,24 @@ export async function enableSpeakerOutput() {
   if (await adoptExistingSpeakerSession(targetId)) return true;
   // 本机正在播放/暂停在某处：投放到音箱时从当前位置续播，而不是从头开始
   const localPos = Math.max(0, Number(state.currentTime) || 0);
-  const options = state.playing || localPos > 0.5 ? { startAt: localPos } : {};
+  const midStart = state.playing || localPos > 0.5;
+  if (midStart) {
+    // 中途投放需要桥接具备按需切片能力（2.1.0+ 且容器内置 ffmpeg）；旧桥接/缺 ffmpeg 直接拒绝并提示升级
+    let health = null;
+    try {
+      health = await speakerHealth(api, cfg);
+      speakerSliceSupported = speakerSupportsSlice(health);
+    } catch {
+      speakerSliceSupported = null;
+    }
+    if (speakerSliceSupported !== true) {
+      const msg = '当前桥接服务不支持从播放位置中途投放：请升级桥接服务到 2.1.0（镜像自带 ffmpeg），或先回到曲目开头再投放';
+      state.error = msg;
+      emit();
+      return false;
+    }
+  }
+  const options = midStart ? { startAt: localPos } : {};
   await playOnSpeaker(song, targetId, options);
   return state.speakerMode;
 }
@@ -1529,6 +1673,7 @@ export async function disableSpeakerOutput() {
   const sessionMode = state.speakerSessionSupported === true && Boolean(deviceId);
   const resumeAt = Math.max(0, Number(state.currentTime) || 0);
   stopSpeakerWatch();
+  stopSpeakerHostAudio();
   speakerWasPlaying = false;
   if (api && hasSpeakerBridge(cfg)) {
     try {
@@ -1796,8 +1941,7 @@ function ensureAudio() {
       return;
     }
     state.playing = false;
-    state.error = '音频加载失败，请检查「播放地址」是否可被浏览器访问';
-    emit();
+    reportPlaybackFailure(song, code || 2, resolveStreamUrl(song));
   });
   document.body.appendChild(audio);
   return audio;
@@ -1925,15 +2069,44 @@ function libraryFingerprint(library) {
   ].join('|');
 }
 
+/** 影响播放内容的配置指纹（媒体库连接 + 当前槽位）；仅外观/音箱设置变化不影响播放 */
+function playbackConfigKey(cfg) {
+  if (!cfg) return '';
+  return [
+    cfg.type || '',
+    cfg.apiBase || '',
+    cfg.streamBase || '',
+    cfg.username || '',
+    cfg.password || '',
+    cfg.token || '',
+    cfg.activeLibrary || 'lib1',
+  ].join('|');
+}
+
+/** 两份配置是否对应同一套播放内容（同媒体库连接 + 同槽位） */
+export function samePlaybackConfig(a, b) {
+  if (!a || !b) return false;
+  return playbackConfigKey(a) === playbackConfigKey(b);
+}
+
 /**
  * 激活指定卡片的配置：播放状态仍为全局单实例，连接与外观按卡片隔离。
- * 缓存命中时同步切换生效配置，保证卡片点击捕获阶段先于按钮回调生效。
+ * - 卡片保存的配置与当前生效配置等价（同一媒体库连接与槽位）：只把界面归属切到本卡片，
+ *   不重载配置、不打断本机播放/音箱投放；
+ * - 配置确实不同才走 refreshConfig 切换（会按切换媒体库的语义停播并清空旧队列）。
  */
 export function activateWidget(widgetId = '') {
   if (!widgetId) return Promise.resolve(null);
   const cached = peekConfigCache(widgetId);
   if (cached) {
     if (state.configWidgetId === widgetId && state.config === cached) return Promise.resolve(cached);
+    if (samePlaybackConfig(cached, state.config)) {
+      const changedOwner = state.configWidgetId !== widgetId;
+      state.configWidgetId = widgetId;
+      state.configRevision += 1;
+      if (changedOwner) emit();
+      return Promise.resolve(state.config);
+    }
     return Promise.resolve(refreshConfig(cached, widgetId));
   }
   return loadConfig(api, widgetId).then((cfg) => (cfg ? refreshConfig(cfg, widgetId) : null));
@@ -1946,16 +2119,7 @@ export async function refreshConfig(savedConfig = null, widgetId = '') {
   state.configWidgetId = widgetId;
   const oldSlot = previous?.activeLibrary || 'lib1';
   const newSlot = nextConfig?.activeLibrary || 'lib1';
-  const changed =
-    !previous ||
-    !nextConfig ||
-    previous.apiBase !== nextConfig.apiBase ||
-    previous.streamBase !== nextConfig.streamBase ||
-    previous.username !== nextConfig.username ||
-    previous.password !== nextConfig.password ||
-    previous.type !== nextConfig.type ||
-    previous.token !== nextConfig.token ||
-    previous.activeLibrary !== nextConfig.activeLibrary;
+  const changed = !samePlaybackConfig(previous, nextConfig);
 
   if (!changed) {
     state.config = nextConfig;
@@ -2029,6 +2193,7 @@ export async function refreshConfig(savedConfig = null, widgetId = '') {
     }
   }
   stopSpeakerWatch();
+  stopSpeakerHostAudio();
   speakerWasPlaying = false;
   speakerLastError = '';
   resetSpeakerRevision();
@@ -3380,15 +3545,19 @@ function updateMediaSessionPosition() {
   if (!mediaSessionAvailable()) return;
   const session = navigator.mediaSession;
   if (typeof session.setPositionState !== 'function') return;
-  const duration = !isSharedAbsStream() && audio && Number.isFinite(audio.duration) && audio.duration > 0
-    ? audio.duration
-    : Number(state.duration) || 0;
+  const speaker = Boolean(state.speakerMode);
+  const duration = speaker
+    ? Number(state.duration) || 0
+    : (!isSharedAbsStream() && audio && Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : Number(state.duration) || 0);
   if (!(duration > 0)) return;
-  const position = Math.min(Math.max(0, state.currentTime || 0), duration);
+  const rawPos = speaker ? speakerPositionNow() : (state.currentTime || 0);
+  const position = Math.min(Math.max(0, rawPos), duration);
   try {
     session.setPositionState({
       duration,
-      playbackRate: (audio && audio.playbackRate) || 1,
+      playbackRate: (!speaker && audio && audio.playbackRate) || 1,
       position,
     });
   } catch {
@@ -3475,8 +3644,14 @@ function ensureMediaSession() {
         // 浏览器不支持该动作时跳过
       }
     };
+    // 音箱投放时系统媒体键统一走播放器自身入口（由播放器转发给桥接会话）
+    const speakerActive = () => Boolean(state.speakerMode && hasSpeakerBridge(speakerConfig()));
     bind('play', () => {
       if (!currentSong()) return;
+      if (speakerActive()) {
+        if (!state.playing) togglePlay();
+        return;
+      }
       const element = ensureAudio();
       if (!element.getAttribute('src')) {
         playCurrent();
@@ -3489,6 +3664,10 @@ function ensureMediaSession() {
       }
     });
     bind('pause', () => {
+      if (speakerActive()) {
+        if (state.playing) togglePlay();
+        return;
+      }
       if (!audio) return;
       try {
         pauseAudio(audio);
@@ -3497,6 +3676,10 @@ function ensureMediaSession() {
       }
     });
     bind('stop', () => {
+      if (speakerActive()) {
+        if (state.playing) togglePlay();
+        return;
+      }
       if (!audio) return;
       try {
         pauseAudio(audio);
@@ -3515,10 +3698,14 @@ function ensureMediaSession() {
       if (details && Number.isFinite(details.seekTime)) seek(details.seekTime);
     });
     bind('seekbackward', (details) => {
-      seek((state.currentTime || 0) - (details?.seekOffset || 10));
+      const offset = Number(details?.seekOffset) || 10;
+      if (speakerActive()) skipSeconds(-offset);
+      else seek((state.currentTime || 0) - offset);
     });
     bind('seekforward', (details) => {
-      seek((state.currentTime || 0) + (details?.seekOffset || 10));
+      const offset = Number(details?.seekOffset) || 10;
+      if (speakerActive()) skipSeconds(offset);
+      else seek((state.currentTime || 0) + offset);
     });
   }
   syncMediaSession(true);

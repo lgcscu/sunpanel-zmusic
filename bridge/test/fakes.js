@@ -68,7 +68,7 @@ export async function startMedia(files = {}) {
     }
     const body = cfg.buffer.subarray(start, end + 1)
     const headers = {
-      'Content-Type': 'audio/mpeg',
+      'Content-Type': cfg.contentType || 'audio/mpeg',
       'Accept-Ranges': 'bytes',
       'Content-Length': String(body.length),
     }
@@ -236,6 +236,8 @@ export async function startCloud({ devices = [], account = true } = {}) {
       res.on('end', () => {
         if (gen !== dev.gen) return
         dev.streamEnded = true
+        // 分块传输没有 Content-Length：按实收字节与 byteRate 估算播放时长，模拟真实音箱播完上报
+        if (!(dev.duration > 0) && dev.byteRate > 0 && bytes > 0) dev.duration = bytes / dev.byteRate
       })
     })
     dev._req = req

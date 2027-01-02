@@ -1,6 +1,6 @@
 # 极音乐 · 小爱音箱桥接服务（zmusic-bridge）
 
-> 适用版本：v2.0.0 · 官方镜像：`ghcr.io/lgcscu/zmusic-bridge:2.0.0`（同时提供 `latest`）
+> 适用版本：v2.1.0 · 官方镜像：`ghcr.io/lgcscu/zmusic-bridge:2.1.0`（同时提供 `2.1`、`latest`）
 
 这是「极音乐·有声书」Sun-Panel V2 微应用的可选配套服务：把音乐与有声书投送到小爱音箱播放，并由桥接服务接管整条播放会话（队列连播、自动切歌、暂停恢复、定时停止、有声书快进快退与拖动）。**不启用小爱音箱投放时无需部署本服务**，微应用本体可独立使用。
 
@@ -36,7 +36,7 @@ docker compose logs --tail=50      # 确认已启动且健康检查通过
 ```yaml
 services:
   zmusic-bridge:
-    image: ghcr.io/lgcscu/zmusic-bridge:2.0.0
+    image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
     ports:
@@ -56,7 +56,7 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
   -p 8099:8099 \
   -e ADMIN_TOKEN='请替换为自定义强口令' \
   -v "$(pwd)/bridge-data:/data" \
-  ghcr.io/lgcscu/zmusic-bridge:2.0.0
+  ghcr.io/lgcscu/zmusic-bridge:2.1.0
 ```
 
 ### 配置项说明
@@ -69,6 +69,8 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 | `ZMUSIC_STREAM_TTL_MS` | `21600000`（6 小时） | 音频流令牌的滑动过期时间（毫秒）；每次成功拉流会续期到从现在起该时长，用于长章节跨过初始过期时间继续播放 |
 | `ZMUSIC_ACCOUNT_BASE` | `https://account.xiaomi.com` | 小米账号服务地址（一般无需修改，仅测试/私有代理时使用） |
 | `ZMUSIC_MINA_BASE` | `https://api2.mina.mi.com` | 小爱云端指令服务地址（一般无需修改） |
+| `ZMUSIC_SLICE_AUDIO` | `auto` | 按需切片策略：`auto` 按源格式自动选择并逐级降级；`copy` 只用无损封装；`flac` 强制 FLAC 无损重编；`mp3` 强制 320k MP3 |
+| `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件路径；官方镜像已内置。不可用时服务正常启动，中途投放退化为从头播放 |
 
 > 忘记管理口令：修改 `ADMIN_TOKEN` 后重启容器，或读取挂载目录下 `first-admin-token.txt`。修改 `ADMIN_TOKEN` 后，微应用设置页里的「桥接服务管理口令」也要同步更新。
 > 安全建议：单账号只部署一个桥接实例；管理页旧版 `/api/play` 必须显式提供 `allowedHosts`，不得回源任意内网；跨网段时建议 HTTPS 或受信任内网访问。
@@ -81,9 +83,10 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 
 ### 镜像标签与架构
 
-- 标签：`2.0.0`（与微应用版本对应，推荐固定使用）、`latest`（跟随最新发布）；
+- 标签：`2.1.0`（与微应用版本对应，推荐固定使用）、`2.1`、`latest`（跟随最新发布）；
 - 架构：`linux/amd64`、`linux/arm64`（由 GitHub Actions 自动构建并推送至 GitHub Container Registry）；
-- 镜像内置 `HEALTHCHECK`（每 30 秒访问容器内管理页），并以非 root 用户 `node`（UID 1000）运行。
+- 镜像内置 `HEALTHCHECK`（每 30 秒访问容器内管理页），并以非 root 用户 `node`（UID 1000）运行；
+- 镜像已内置 `ffmpeg`（`apk add ffmpeg`），仅用于中途投放与单文件多章节的按需切片，从头播放与切歌不调用它。
 
 ---
 
@@ -120,8 +123,13 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 ### 音频流处理
 
 - 微应用把歌曲 / 章节的媒体库直链登记到会话，桥接返回带 HMAC 签名的代理流地址给音箱；
-- **普通歌曲 / 多文件有声书**：按原文件 Range 代理，支持任意字节范围；
-- **单文件多章节有声书（m4b 等 `tracks.length === 1 && chapters.length > 1`）**：只拉取该章节对应字节区间（按整本时长比例估算起止位置），天然支持章节尾段落、跨章快进与按字节区间拖动，快进误差通常在 1–3 秒内；
+- **从头播放与切歌（原码透传）**：直接按 Range 代理原文件，不转码、不切片、不调用 ffmpeg，NAS 几乎零负担；
+- **中途投放 / 单文件多章节（按需切片）**：仅当队列项需要截取片段（`sliceMode: 'ffmpeg'`）时启动 ffmpeg：
+  - 起止时间由 `startAt / endAt / totalDuration` 计算，`-ss <start> -t <len>` 精确截取；
+  - 策略按源格式自动选择并逐级降级：FLAC 源 `copy-flac` → `flac`（`-c:a flac -compression_level 0` 无损重编）→ `mp3`（320k）；MP3 源 `copy-mp3` → `flac` → `mp3`；其他格式（m4a 等）`flac` → `mp3`；
+  - 首字节超时 25 秒、ffmpeg 非 0 退出或策略不受支持时自动尝试下一策略；响应头 `X-Zmusic-Slice` 标明本次实际使用的策略；
+- **降级**：旧版桥接无 `slice-ffmpeg` 能力时微应用拒绝中途投放并提示升级；新版桥接缺 ffmpeg（`/api/health` 的 `features` 不含 `slice-ffmpeg`）时中途投放退化为整文件从头播放，响应头 `x-zmusic-slice: none`，会话快照 `sliceMode: 'none'`，微应用据此在卡片提示；
+- **单文件多章节有声书（m4b 等 `tracks.length === 1 && chapters.length > 1`）**：按章节时间轴切片，支持章节尾段落、跨章快进与拖动定位；
 - **流令牌**：`<id>.<hmac>` 签名只含 id，过期时间保存在桥接本地并滑动续期，长时间播放单章不会因为初始令牌过期而断流；
 - **回源安全**：只允许回源到会话登记的媒体库主机白名单（忽略端口），始终拦截云元数据地址（`169.254.169.254` 等）；重定向逐跳校验，跨主机时去掉 `Authorization`。
 
@@ -132,9 +140,9 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 | `POST /api/session/play` | 开始/替换会话：`{deviceId, queue, index, mode, startAt, allowedHosts, volume, timer}`。`queue[]` 每项支持 `{key,title,artist,url,headers,duration,startAt,endAt,totalDuration,audioId}`（`startAt/endAt/totalDuration` 用于单文件多章切片，单位秒） |
 | `POST /api/session/command` | 下发命令：`{deviceId, action, ...}`；`action` 支持 `play`、`pause`、`next`、`prev`、`playIndex`、`restart`、`seek`、`seekRelative`、`setVolume`、`setMode`、`setQueue`、`setTimer`、`clearTimer`、`stop` |
 | `GET /api/session?deviceId=xxx` | 读取当前会话快照；无会话时返回 `snapshot: null` |
-| `GET /api/health` | 返回 `{ok, loggedIn, features: ['session-v1','stream-v2'], version}`；微应用可据此识别是否支持会话引擎（旧版桥接自动降级到单曲 `/api/play`） |
+| `GET /api/health` | 返回 `{ok, loggedIn, features: ['session-v1','stream-v2','slice-ffmpeg'], version}`；`slice-ffmpeg` 仅在 ffmpeg 可用时出现；微应用据此识别是否支持会话引擎与按需切片（旧版桥接自动降级到单曲 `/api/play`） |
 
-快照字段：`deviceId, state(idle/playing/connecting/paused/interrupted/error), interrupted, index, queueLength, mode, trackKey, title, artist, duration, position, volume, timer, revision, error, warning, updatedAt, serverNow`。
+快照字段：`deviceId, state(idle/playing/connecting/paused/interrupted/error), interrupted, index, queueLength, mode, trackKey, title, artist, duration, position, volume, timer, revision, error, warning, updatedAt, serverNow, sliceMode(full/ffmpeg/none), streamStart`。
 
 ---
 
@@ -142,18 +150,18 @@ docker run -d --name zmusic-bridge --restart unless-stopped \
 
 ```bash
 cd bridge
-docker build -t zmusic-bridge:2.0.0 .
+docker build -t zmusic-bridge:2.1.0 .
 docker run -d --name zmusic-bridge -p 8099:8099 \
   -e ADMIN_TOKEN='请替换为自定义强口令' \
   -v "$(pwd)/bridge-data:/data" \
-  zmusic-bridge:2.0.0
+  zmusic-bridge:2.1.0
 ```
 
 本地自测与长跑验证（无需容器，Node.js ≥ 22，零第三方依赖）：
 
 ```bash
 cd bridge
-npm test        # 27 个自动化用例：基础接口、会话引擎、安全加固、边界回归
+npm test        # 30 个自动化用例：基础接口、会话引擎、ffmpeg 按需切片、安全加固、边界回归
 npm run soak    # 稳定性长跑，默认 60 分钟；可用 SOAK_MINUTES=3 缩短冒烟
                 # 例：SOAK_MINUTES=60 SOAK_REPORT=./soak.json npm run soak
 npm start       # 默认监听 8099，数据目录 ./data
@@ -185,6 +193,8 @@ npm start       # 默认监听 8099，数据目录 ./data
 | 卡片提示「音箱未开始播放，请检查设备是否在线后点播放重试」 | 确认音箱在线且未被其他 App 占用；重试一次仍失败可重启音箱或稍后再试（频繁重试可能触发风控，建议间隔操作） |
 | 卡片提示「登录态已过期，请重新扫码」 | 小米登录凭据失效，打开桥接管理页重新扫码登录 |
 | 卡片提示「音频源返回 HTTP 401/403/404」 | 媒体库账号/令牌失效或该曲目不存在，先在微应用本机播放确认媒体库连接正常 |
+| 卡片提示「当前桥接服务不支持从播放位置中途投放：请升级桥接服务到 2.1.0」 | 桥接仍是 2.0.0 或更早版本，不支持按需切片；升级桥接镜像到 `2.1.0`，或先回到曲目开头再投放 |
+| 卡片提示「桥接服务缺少 ffmpeg，无法从原位置续播，已改为从头播放」 | 桥接 2.1.0 容器缺少 ffmpeg（例如自行构建未安装）；换用官方镜像，或自行在镜像中安装 ffmpeg 后重启 |
 | 自签名 HTTPS 媒体库无法回源 | 在桥接管理页「HTTPS 证书校验例外」填入该主机名（仅对该主机放宽校验） |
 | 卡片上找不到 MI 图标 | 需要在「小爱音箱投放（可选）」中勾选「启用投放到小爱音箱」并保存 |
 

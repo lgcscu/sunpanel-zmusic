@@ -4,6 +4,7 @@ import path from 'node:path'
 import { Store } from '../src/store.js'
 import { createServer } from '../src/server.js'
 import { startCloud, startMedia } from './fakes.js'
+import { createFakeFfmpeg } from './fake-ffmpeg.js'
 
 export const ADMIN = 'admin-test-token'
 
@@ -62,12 +63,19 @@ export async function makeApp({
     persistDelayMs: 60,
     ...sessionOptions,
   }
+  const extraStream = streamOptions || {}
+  const ffmpeg = extraStream.ffmpeg || createFakeFfmpeg({ bytesPerSecond: 8000, ...(extraStream.ffmpegOptions || {}) })
+  const streamOpts = {
+    ffmpegPath: 'fake-ffmpeg',
+    spawn: ffmpeg.spawn,
+    ...extraStream,
+  }
   let api = null
   let base = ''
   async function startServer() {
     api = createServer({
       store,
-      options: { xiaomi: xiaomiOpts, session: sessionOpts, stream: streamOptions },
+      options: { xiaomi: xiaomiOpts, session: sessionOpts, stream: streamOpts },
     })
     await new Promise((r) => api.server.listen(0, '127.0.0.1', r))
     base = `http://127.0.0.1:${api.server.address().port}`
@@ -103,6 +111,7 @@ export async function makeApp({
   const app = {
     media,
     cloud,
+    ffmpeg,
     store,
     dir,
     get api() { return api },

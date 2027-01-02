@@ -134,6 +134,7 @@ export class SessionManager {
       allowedHosts: session.allowedHosts,
       state: session.state,
       streamStart: session.streamStart,
+      sliceMode: session.sliceMode || 'full',
       posBase: session.posBase,
       baseAt: session.baseAt,
       tokenId: session.tokenId,
@@ -198,6 +199,7 @@ export class SessionManager {
           revision: (Number(raw.revision) || 0) + 1,
           updatedAt: now,
           streamDone: false,
+          sliceMode: ['ffmpeg', 'none'].includes(raw.sliceMode) ? raw.sliceMode : 'full',
           pausedAt: Number(raw.pausedAt) || 0,
           publicBaseUrl: String(raw.publicBaseUrl || ''),
         }
@@ -912,9 +914,13 @@ export class SessionManager {
     await this._probeItem(session, item)
     const device = await this._resolveDevice(session.deviceId)
     const slice = computeSlice(item, pos)
+    const canSlice = slice ? await this.streams.canSlice() : false
+    const sliced = Boolean(slice && canSlice)
+    // 无 ffmpeg 时中途投放退化：本次流从文件开头播放，播放进度也从头算
+    const playPos = slice && !sliced ? 0 : pos
     const host = (parseHttpUrl(item.url)?.hostname || '').toLowerCase()
     const entry = this.streams.createEntry(item.url, item.headers, {
-      slice,
+      slice: sliced ? slice : null,
       allowedHosts: session.allowedHosts,
       insecureTLS: this.store.insecureHosts().includes(host),
       ttlMs: this.options.streamTokenTtlMs,
@@ -922,6 +928,11 @@ export class SessionManager {
     const base = session.publicBaseUrl || String(this.store.state.publicBaseUrl || this._defaultBaseUrl || '').replace(/\/+$/, '')
     if (!base) throw new Error('缺少音箱可访问的桥接服务地址，请在桥接管理页设置「音箱拉流地址」')
     const streamUrl = `${base}/api/stream?token=${encodeURIComponent(entry.token)}`
+    session._pendingTokenDone = ''
+    // 提前登记新流令牌：音箱可能在 playUrl 返回前就把小流整段拉完（切片流写入很快），
+    // 这样 handleStreamDone 能认出这次结束属于本次投流而不是上一次。
+    const prevTokenId = session.tokenId
+    session.tokenId = entry.id
     let res
     try {
       res = await this.xiaomi.playUrl(session.deviceId, streamUrl, device.hardware || '', {
@@ -929,21 +940,26 @@ export class SessionManager {
         disabledModels: this.store.state.disabledModels || [],
       })
     } catch (err) {
+      session.tokenId = prevTokenId
       this.streams.remove(entry.id)
       throw err
     }
     if (!res || !res.ok) {
+      session.tokenId = prevTokenId
       this.streams.remove(entry.id)
       throw new Error(res?.error || '音箱未受理播放指令')
     }
     if (this.sessions.get(session.deviceId) !== session) return
+    const earlyDone = session._pendingTokenDone === entry.id
+    session._pendingTokenDone = ''
     const now = Date.now()
-    session.streamStart = pos
-    session.posBase = pos
+    session.streamStart = playPos
+    session.sliceMode = sliced ? 'ffmpeg' : slice ? 'none' : 'full'
+    session.posBase = playPos
     session.baseAt = now
     session.tokenId = entry.id
     session.castId = (Number(session.castId) || 0) + 1
-    session.streamDone = false
+    session.streamDone = earlyDone
     session.error = ''
     session.state = 'playing'
     session.recastOnResume = false
@@ -963,9 +979,10 @@ export class SessionManager {
 
   handleStreamDone(tokenId) {
     for (const session of this.sessions.values()) {
-      if (session.tokenId === tokenId && session.state === 'playing') {
-        session.streamDone = true
-      }
+      if (session.tokenId !== tokenId) continue
+      // 记下是哪个令牌结束的：投流指令返回前就读完时由 _cast 结算，避免被当作旧流忽略
+      session._pendingTokenDone = tokenId
+      if (session.state === 'playing') session.streamDone = true
     }
   }
 
@@ -1056,6 +1073,8 @@ export class SessionManager {
       artist: item?.artist || '',
       duration: round3(item?.duration || 0),
       position: round3(pos),
+      sliceMode: session.sliceMode || 'full',
+      streamStart: round3(session.streamStart || 0),
       volume: session.volume,
       timer: this._timerSnapshot(session, now),
       revision: session.revision,

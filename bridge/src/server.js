@@ -13,7 +13,7 @@ import {
   MAX_BODY_DRAIN_BYTES,
 } from './constants.js'
 
-const BRIDGE_VERSION = '2.0.0'
+const BRIDGE_VERSION = '2.1.0'
 const MAX_CONNECTIONS = 256
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -270,10 +270,11 @@ export function createServer({ store, options = {} }) {
 
     try {
       if (pathname === '/api/health' && method === 'GET') {
+        const sliceReady = await streams.canSlice()
         sendJson(res, 200, {
           ok: true,
           loggedIn: store.hasXiaomiToken(),
-          features: BRIDGE_FEATURES,
+          features: sliceReady ? BRIDGE_FEATURES : BRIDGE_FEATURES.filter((f) => f !== 'slice-ffmpeg'),
           version: BRIDGE_VERSION,
         })
         return

@@ -315,6 +315,7 @@ export class Widget extends SunPanelWidgetElement {
     this._progressUpHandler = null;
     this._speakerBusy = false;
     this._switchingLib = false;
+    this._pendingSwitch = null;
     // 卡片封面取色背景（模糊色块，非原图）交叉淡入
     this._bgUrl = '';
     this._bgPrevUrl = '';
@@ -477,7 +478,10 @@ export class Widget extends SunPanelWidgetElement {
    */
   get _view() {
     const live = this.playback || {};
-    const active = Boolean(this._widgetId) && live.configWidgetId === this._widgetId;
+    // 本卡与当前生效播放配置等价（同媒体库连接与槽位）也视为活跃，
+    // 避免多张同库卡片只有“最后一次点击”的那张显示播放态/音箱图标旋转
+    const active = Boolean(this._widgetId) && (live.configWidgetId === this._widgetId
+      || (live.config && this._cardConfig && player.samePlaybackConfig(this._cardConfig, live.config)));
     const cfg = this._slotConfig || live.config || null;
     const libraryType = isAbsConfig(cfg) ? 'audiobookshelf' : 'subsonic';
     const idleLyrics = { status: 'idle', lines: [], songId: '' };
@@ -1035,11 +1039,49 @@ export class Widget extends SunPanelWidgetElement {
   /** 一键切换媒体库：在已配置的库之间循环，沿用设置页切换语义（停播并清空旧队列） */
   async _switchLibrary(event) {
     event?.stopPropagation?.();
-    if (this._switchingLib) return;
+    if (this._switchingLib || this._pendingSwitch) return;
     const slots = this._librarySlots;
     if (slots.length < 2 || !this._widgetId) return;
     const index = slots.indexOf(this._activeSlot);
     const next = slots[(index + 1) % slots.length] || slots[0];
+    // 正在播放或音箱投放中：先确认再切换，避免一键误触停掉播放/投放
+    const live = player.getState();
+    if (live.playing || live.speakerMode) {
+      this._pendingSwitch = next;
+      this.requestUpdate();
+      return;
+    }
+    await this._applySwitchLibrary(next);
+  }
+
+  /** 切换确认条：播放/投放中切库前需明确确认 */
+  _switchConfirm() {
+    const next = this._pendingSwitch;
+    if (!next) return nothing;
+    return html`<div class="switch-confirm" @click=${(event) => event.stopPropagation()}>
+      <span class="switch-confirm-text">${this.t('WIDGET_SWITCH_LIBRARY_CONFIRM')} · ${this._slotName(next)}</span>
+      <button
+        class="switch-confirm-btn"
+        @click=${(event) => {
+    event.stopPropagation();
+    this._pendingSwitch = null;
+    this.requestUpdate();
+  }}
+      >${this.t('WIDGET_CANCEL')}</button>
+      <button
+        class="switch-confirm-btn primary"
+        @click=${(event) => {
+    event.stopPropagation();
+    const target = this._pendingSwitch;
+    this._pendingSwitch = null;
+    if (target) this._applySwitchLibrary(target);
+  }}
+      >${this.t('WIDGET_CONFIRM')}</button>
+    </div>`;
+  }
+
+  async _applySwitchLibrary(next) {
+    if (!this._widgetId) return;
     const api = this.spCtx?.api;
     this._switchingLib = true;
     this.requestUpdate();
@@ -1937,6 +1979,11 @@ export class Widget extends SunPanelWidgetElement {
     if (this._isAbs) return this._chaptersBlock();
     const lyr = this._view.lyrics;
     if (!lyr || lyr.status === 'idle') return nothing;
+    // 切歌后旧曲歌词尚未被新请求覆盖时，不显示上一首的歌词
+    const songId = String(this._song?.id || '');
+    if (songId && lyr.songId && String(lyr.songId) !== songId) {
+      return html`<div class="lyrics empty">${this.t('WIDGET_LYRICS_LOADING')}</div>`;
+    }
     if (lyr.status === 'loading') {
       return html`<div class="lyrics empty">${this.t('WIDGET_LYRICS_LOADING')}</div>`;
     }
@@ -2366,6 +2413,7 @@ export class Widget extends SunPanelWidgetElement {
       <div class="glass"></div>
       ${this._cardBackground()}
       ${this._headActions()}
+      ${this._switchConfirm()}
       <div class="body standard-body ${circular ? 'circular' : 'square'}">
         ${circular
     ? html`<div class="cd-player standard-cd">
@@ -2391,6 +2439,7 @@ export class Widget extends SunPanelWidgetElement {
       <div class="glass"></div>
       ${this._cardBackground()}
       ${this._headActions()}
+      ${this._switchConfirm()}
       <div class="body row-body">
         ${this._artZone(500)}
         <div class="side">
@@ -2418,6 +2467,7 @@ export class Widget extends SunPanelWidgetElement {
       <div class="glass"></div>
       ${this._cardBackground()}
       ${this._headActions()}
+      ${this._switchConfirm()}
       <div class="body four-body">
         <div class="cd-player">
           <div class="cd-stage ${style === 'square' ? 'square-stage' : ''}">
@@ -3571,6 +3621,45 @@ export class Widget extends SunPanelWidgetElement {
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
       transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+    }
+    /* 切库确认条：播放/投放中点切库时弹出，确认后才停播切换 */
+    .switch-confirm {
+      position: absolute;
+      top: 48px;
+      right: 8px;
+      left: 8px;
+      z-index: 8;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(8px);
+      color: #fff;
+      font-size: 12px;
+      line-height: 1.3;
+    }
+    .switch-confirm-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .switch-confirm-btn {
+      flex: none;
+      height: 24px;
+      padding: 0 9px;
+      border: none;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.18);
+      color: #fff;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .switch-confirm-btn.primary {
+      background: #3b82f6;
     }
     .head-btn svg {
       width: 17px;

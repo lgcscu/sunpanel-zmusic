@@ -2,6 +2,36 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
+## [2.1.0] - 2027-01-02
+
+音频流处理重做：从头播放与切歌全程原码透传，只有「中途投放」和「单文件多章节」才按需用 ffmpeg 切片；桥接镜像内置 ffmpeg，旧桥接或缺 ffmpeg 时明确提示并退化，不再静默按字节切片播放。
+
+### Added
+
+- **按需切片（ffmpeg 可选组件）**：桥接 `StreamRegistry` 新增 ffmpeg 切片管线，仅当会话项需要截取片段（中途投放 `startAt`、单文件多章节 `startAt/endAt`）时启动 ffmpeg，策略按源格式自动选择：FLAC 源先 `-c:a copy` 无损封装（`copy-flac`），MP3 源先 `copy-mp3`，失败或首字节超时（25 秒）降级 `-c:a flac -compression_level 0` 无损重编，最后 320k MP3；流响应头 `X-Zmusic-Slice` 标明实际策略。
+- **能力协商 `slice-ffmpeg`**：`/api/health` 的 `features` 在 ffmpeg 可用时新增 `slice-ffmpeg`；微应用据此判断能否中途投放，旧桥接（无该能力）中途投放直接拒绝并提示升级，新桥接缺 ffmpeg 时退化为从头播放并在卡片显示一行提示（切歌/退出后清除）。
+- **配置项**：桥接新增 `ZMUSIC_SLICE_AUDIO=auto|copy|flac|mp3`（默认 `auto`）与 `FFMPEG_PATH`（默认 `ffmpeg`）；镜像 `Dockerfile` 基于 `node:22-alpine` 安装 `ffmpeg`，不安装时服务仍可运行并自动退化。
+- **切库二次确认**：卡片在播放或音箱投放中切换媒体库时改为就地确认（「切换将停止当前播放」+ 取消 / 继续切换），避免误触停播；新语言包键 `WIDGET_SWITCH_LIBRARY_CONFIRM`、`WIDGET_CANCEL`、`WIDGET_CONFIRM`。
+- **歌词占位**：切歌后歌词未就绪时显示「歌词加载中…」，不再残留上一首歌词。
+
+### Changed
+
+- **音频代理改为原码透传为主**：从头播放与切歌直接按 Range 代理原文件，不经过任何转码或字节切片；移除旧的按字节比例切片实现（`_proxySliced`/`_ensureSize`），单文件多章节与中途投放统一走 ffmpeg 切片；ffmpeg 不可用或全部策略失败时退回整文件原码并由响应头 `x-zmusic-slice: none` 标明。
+- **投放态媒体会话**：投放期间用一个静音循环宿主 `<audio>` 维持锁屏 / 通知栏媒体控制，MediaSession 播放 / 暂停 / 停止统一走 `togglePlay`，快退快进走 `skipSeconds`，进度上报使用桥接快照位置（1 秒速率）；页面从后台回到前台时强制同步一次位置。
+- **版本号对齐**：微应用与桥接统一为 `2.1.0`，`package.json`、`app.json`、`config/app.config.js`、桥接 `package.json` 与 compose 镜像标签 `ghcr.io/lgcscu/zmusic-bridge:2.1.0` 保持一致。
+- **播放失败提示分级**：按网络中断 / 数据损坏或编码不支持 / 加载中止给出对应原因与建议，重连最终失败时给出「音频加载中断」提示。
+- **切换实例不重载播放配置**：同一套播放配置在实例间切换时只更新配置来源，不再重置播放队列。
+- 桥接 `/api/session` 快照新增 `sliceMode`（`full` / `ffmpeg` / `none`）与 `streamStart` 字段；会话持久化同步记录 `sliceMode`。
+
+### Fixed
+
+- **小流提前读完被忽略**：切片流体积较小，音箱可能在 `POST /api/session/play` 返回前就读完整个流，旧逻辑只在当前令牌之后才记录 `streamDone`，导致自动进入下一章/下一首卡住；现在投流前预先登记令牌并记录提前完成标记，投流返回后立即结算。
+- **桥接自动连播**：修正切片模式下自动进入下一章与跨章定位的 `-ss/-t` 计算。
+
+### Tests
+
+- 桥接自动化用例增至 30 个：新增 ffmpeg 策略选择、HEAD 探测、上游 4xx、请求头透传、copy 失败切换 flac、首字节超时切换并终止旧进程、全部失败退化整文件、无 ffmpeg 能力过滤与不启动子进程、多章节各次 `-ss/-t` 校验、旧桥接降级为从头播放等回归；`npm test` 30/30 通过。
+
 ## [2.0.0] - 2026-12-31
 
 大版本更新：卡片按手机等触屏浏览器重做，尺寸收为三种，新增小爱音箱投放与按键注解图集。

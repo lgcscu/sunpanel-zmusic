@@ -159,33 +159,33 @@ test('有声书单文件多章节：切片起点、章节内拖动、跨章快�
   })
   t.after(async () => { await app.close(); app.cleanup() })
   const queue = chapters(app.media, '/book.m4b', [[0, 4, '第一章'], [4, 8, '第二章'], [8, 12, '第三章']], 12)
+  const ffCalls = app.ffmpeg.state.calls
+  const waitSlice = (pred, label) => waitFor(() => {
+    const call = ffCalls.at(-1)
+    return call && call.url === app.media.url('/book.m4b') && pred(call) ? call : null
+  }, { timeout: 2500, label })
   const res = await app.playSession({ deviceId: 'dev-a', queue, index: 1, mode: 'loop', startAt: 1, allowedHosts: HOSTS })
   assert.equal(res.status, 200, JSON.stringify(res.data))
   assert.equal(res.data.snapshot.index, 1)
+  assert.equal(res.data.snapshot.sliceMode, 'ffmpeg')
+  assert.ok(Math.abs(res.data.snapshot.streamStart - 1) < 0.05, `流起点应接近 1：${res.data.snapshot.streamStart}`)
   assert.ok(Math.abs(res.data.snapshot.position - 1) < 0.3, `起始位置应接近 1：${res.data.snapshot.position}`)
-  // 第二章从 4s 开始，起点 1s -> 整本书 5s，字节区间 40000-63999（文件 96000 字节 / 12 秒）
-  await waitFor(() => app.media.requests.some((r) => r.range === 'bytes=40000-63999'), { timeout: 2500, label: '第二章切片回源' })
+  // 第二章从整本书 4s 开始，起点 1s -> -ss 5.000 -t 3.000
+  await waitSlice((c) => Math.abs(c.start - 5) < 0.1 && Math.abs(c.len - 3) < 0.1, '第二章按需切片（-ss 5 -t 3）')
 
-  // 章内绝对定位到 0.5 秒
+  // 章内绝对定位到 0.5 秒 -> -ss 4.500 -t 3.500
   let cmd = await app.command({ deviceId: 'dev-a', action: 'seek', position: 0.5 })
   assert.equal(cmd.status, 200, JSON.stringify(cmd.data))
   assert.ok(Math.abs(cmd.data.snapshot.position - 0.5) < 0.2)
-  await waitFor(() => app.media.requests.some((r) => r.range === 'bytes=36000-63999'), { timeout: 2000, label: '章内拖动切片' })
+  await waitSlice((c) => Math.abs(c.start - 4.5) < 0.1 && Math.abs(c.len - 3.5) < 0.1, '章内拖动切片（-ss 4.5 -t 3.5）')
 
   // 快退 1 秒：从第二章 0.5 秒跨到第一章 3.5 秒
   cmd = await app.command({ deviceId: 'dev-a', action: 'seekRelative', delta: -1 })
   assert.equal(cmd.status, 200, JSON.stringify(cmd.data))
   assert.equal(cmd.data.snapshot.index, 0)
   assert.ok(Math.abs(cmd.data.snapshot.position - 3.5) < 0.25, `跨章快退位置异常：${cmd.data.snapshot.position}`)
-  // 相对跳转基于“当前推算位置”，等待期间播放仍在推进，所以起点允许 ±0.45s 误差
-  // （96000 字节 / 12 秒 = 8000 字节/秒，3.5s -> 28000，3.85s -> 30800）
-  const firstChapterTail = (r) => {
-    const m = /^bytes=(\d+)-(\d+)$/.exec(r.range || '')
-    if (!m) return false
-    const startSec = Number(m[1]) / 8000
-    return Math.abs(startSec - 3.5) < 0.45 && Number(m[2]) === 31999
-  }
-  await waitFor(() => app.media.requests.some(firstChapterTail), { timeout: 2000, label: '第一章尾段切片' })
+  // 相对跳转基于“当前推算位置”，等待期间播放仍在推进，所以起点允许 ±0.45s 误差；第一章在 4s 结束
+  await waitSlice((c) => Math.abs(c.start - 3.5) < 0.45 && Math.abs(c.len - (4 - c.start)) < 0.1, '第一章尾段切片（-ss≈3.5 -t≈0.5）')
 
   // 快进 1 秒：回到第二章 0.5 秒
   cmd = await app.command({ deviceId: 'dev-a', action: 'seekRelative', delta: 1 })
@@ -193,26 +193,56 @@ test('有声书单文件多章节：切片起点、章节内拖动、跨章快�
   assert.equal(cmd.data.snapshot.index, 1)
   // 相对跳转的起点包含命令执行前流逝的播放时间，并行跑测试时可能有几百毫秒误差
   assert.ok(Math.abs(cmd.data.snapshot.position - 0.5) < 0.85, `跨章快进位置异常：${cmd.data.snapshot.position}`)
+  await waitFor(() => ffCalls.filter((c) => c.url === app.media.url('/book.m4b')).length >= 4, { timeout: 1500, label: '跨章快进重新切片' })
 
   // 暂停后拖动：只保存位置，不重投流；点播放从新位置投流
   cmd = await app.command({ deviceId: 'dev-a', action: 'pause' })
   assert.equal(cmd.data.snapshot.state, 'paused')
   const playBeforePausedSeek = app.cloud.stats.ubusCalls.filter((c) => c.method === 'player_play_url').length
+  const ffBeforePausedSeek = ffCalls.length
   cmd = await app.command({ deviceId: 'dev-a', action: 'seek', position: 1.2 })
   assert.equal(cmd.data.snapshot.state, 'paused')
   assert.ok(Math.abs(cmd.data.snapshot.position - 1.2) < 0.05)
   assert.equal(app.cloud.stats.ubusCalls.filter((c) => c.method === 'player_play_url').length, playBeforePausedSeek)
+  assert.equal(ffCalls.length, ffBeforePausedSeek, '暂停中拖动不应启动切片')
   cmd = await app.command({ deviceId: 'dev-a', action: 'play' })
   assert.equal(cmd.status, 200, JSON.stringify(cmd.data))
   assert.equal(cmd.data.snapshot.state, 'playing')
   assert.ok(Math.abs(cmd.data.snapshot.position - 1.2) < 0.4, `暂停拖动后播放位置异常：${cmd.data.snapshot.position}`)
+  await waitSlice((c) => Math.abs(c.start - 5.2) < 0.15 && Math.abs(c.len - 2.8) < 0.15, '暂停拖动后从 5.2s 切片')
 
-  // 继续播完第二章后自动进入第三章
+  // 继续播完第二章后自动进入第三章（8s -> 12s）
   await waitFor(async () => {
     const s = await app.getSession()
     return s && s.index === 2 && s.state === 'playing' ? s : null
   }, { timeout: 6000, label: '自动进入第三章' })
-  await waitFor(() => app.media.requests.some((r) => r.range === 'bytes=64000-95999'), { timeout: 2500, label: '第三章切片回源' })
+  await waitSlice((c) => Math.abs(c.start - 8) < 0.05 && Math.abs(c.len - 4) < 0.05, '第三章切片（-ss 8 -t 4）')
+})
+
+test('无 ffmpeg 的旧桥接/降级环境：中途投放退化为从头播放且快照标明 sliceMode=none', async (t) => {
+  const app = await makeApp({
+    mediaFiles: { '/book.m4b': { size: 96000 } },
+    streamOptions: { ffmpegOptions: { version: false } },
+    sessionOptions: { pollPlayingMs: 200, verifyCastMs: 60, fastPollMs: 80 },
+  })
+  t.after(async () => { await app.close(); app.cleanup() })
+  const queue = chapters(app.media, '/book.m4b', [[0, 4, '第一章'], [4, 8, '第二章']], 12)
+  const res = await app.playSession({ deviceId: 'dev-a', queue, index: 1, mode: 'loop', startAt: 1, allowedHosts: HOSTS })
+  assert.equal(res.status, 200, JSON.stringify(res.data))
+  assert.equal(res.data.snapshot.sliceMode, 'none')
+  assert.equal(res.data.snapshot.streamStart, 0)
+  assert.ok(res.data.snapshot.position < 0.3, `降级后应从头开始：${res.data.snapshot.position}`)
+  assert.ok(Math.abs(res.data.snapshot.position - (await app.getSession()).position) < 5)
+  assert.equal(app.ffmpeg.state.calls.length, 0, '无 ffmpeg 不应尝试切片')
+  // 音箱拿到的是整文件原码
+  await waitFor(() => app.cloud.stats.streamFetches.length >= 1, { timeout: 2000, label: '音箱拉流' })
+  const fetchInfo = app.cloud.stats.streamFetches.at(-1)
+  assert.equal(fetchInfo.status, 200)
+  assert.equal(fetchInfo.length, 96000)
+  assert.equal(app.media.requests.some((r) => {
+    const m = /^bytes=(\d+)-(\d+)$/.exec(r.range || '')
+    return m && Number(m[2]) > 1
+  }), false, '不应再按字节范围切片回源')
 })
 
 test('定时停止：分钟、按曲目数、指定时刻，均由桥接执行', async (t) => {

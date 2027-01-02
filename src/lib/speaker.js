@@ -124,6 +124,15 @@ export function speakerSupportsSession(health) {
 }
 
 /**
+ * 桥接服务是否支持按需切片（2.1+ 且桥接容器内有 ffmpeg）。
+ * 不支持时中途投放会被退化为从头播放，微应用需先提示而不是假装已从原位置续播。
+ */
+export function speakerSupportsSlice(health) {
+  const features = health && Array.isArray(health.features) ? health.features : [];
+  return features.includes('slice-ffmpeg');
+}
+
+/**
  * 从媒体库配置与音频地址中提取回源主机白名单。
  * 桥接服务只允许回源到会话登记的主机（忽略端口），并始终拦截云元数据地址。
  */
@@ -219,7 +228,7 @@ export async function speakerControl(api, speaker, action, options = {}) {
  * 把一首歌/一节有声书映射成桥接会话队列项。
  * - 音乐与多文件有声书：startAt=0、endAt=0、totalDuration=duration；
  * - 单文件多章节有声书（sharedStream）：登记整本书切片 startAt/endAt/totalDuration，
- *   桥接服务按比例换算字节范围代理出单章音频流。
+ *   桥接服务按需用 ffmpeg 实时截取单章音频流（无 ffmpeg 时退化为从头播放整文件）。
  */
 export function songToSpeakerQueueItem(song, config, index = 0) {
   if (!song || !config) return null;
