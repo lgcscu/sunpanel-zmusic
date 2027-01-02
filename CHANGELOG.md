@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- **极空间 Compose 部署权限**：极空间等 NAS 自动创建的 bind 挂载目录属主为 root，镜像默认 `node`(1000) 启动即报 `EACCES /data/.state.json` 并重启循环；`bridge/docker-compose.yml`、`bridge/nas-compose.yml` 与 README 示例补充 `user: "0:0"`（已在极空间 Z4Pro+ 实测：镜像拉取、启动、health 检查、`/api/health` 返回 `2.1.0` + `slice-ffmpeg` 均正常），并补充 FAQ。
 - **小流提前读完被忽略**：切片流体积较小，音箱可能在 `POST /api/session/play` 返回前就读完整个流，旧逻辑只在当前令牌之后才记录 `streamDone`，导致自动进入下一章/下一首卡住；现在投流前预先登记令牌并记录提前完成标记，投流返回后立即结算。
 - **桥接自动连播**：修正切片模式下自动进入下一章与跨章定位的 `-ss/-t` 计算。
 

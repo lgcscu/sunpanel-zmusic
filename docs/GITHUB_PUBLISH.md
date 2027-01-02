@@ -104,7 +104,7 @@ unzip -p packages/lgcscu-zmusic-2.1.0.zip app.json
 - [x] GHCR 存在 `ghcr.io/lgcscu/zmusic-bridge:2.1.0`（amd64/arm64，镜像历史含 `apk add ffmpeg`）与 `latest`。
 - [x] 仓库与文档已脱敏：不含个人邮箱、个人 NAS 地址与账号名。
 - [ ] 微应用商店上传 `lgcscu-zmusic-2.1.0.zip`，填写 `RELEASE_NOTES_v2.1.0.md` 中的简介、更新日志。
-- [ ] 极空间用 `bridge/docker-compose.yml`（镜像 2.1.0）实际部署验证。
+- [x] 极空间 Compose 实测（2027-01-02，Z4Pro+）：按 `nas-compose.yml` 格式新建项目可拉取 2.1.0 镜像并启动，`/api/health` 返回 `version:2.1.0`、`features:["session-v1","stream-v2","slice-ffmpeg"]`；实测发现 NAS bind 目录属主为 root，容器默认 node(1000) 报 `EACCES /data/.state.json`，compose 已补 `user: "0:0"` 并写入 README；生产 `zmusic-bridge` 项目已由 2.0.0 升级到 2.1.0，数据卷与口令保持不变。
 
 ## 8. 安装包校验值（v2.1.0）
 

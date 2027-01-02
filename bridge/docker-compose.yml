@@ -22,6 +22,9 @@ services:
     image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
+    # NAS / Docker 自动创建的挂载目录属主为 root，镜像默认用户 node(1000) 会报 EACCES /data/.state.json；
+    # 因此以 root 运行容器。若想用非 root，先把 bridge-data 目录 chown -R 1000:1000 再删除本行。
+    user: "0:0"
     ports:
       - "8099:8099"
     environment:

@@ -93,6 +93,7 @@ services:
     image: ghcr.io/lgcscu/zmusic-bridge:2.1.0
     container_name: zmusic-bridge
     restart: unless-stopped
+    user: "0:0"          # NAS 挂载目录属主为 root，需以 root 运行写入 /data
     ports:
       - "8099:8099"
     environment:
